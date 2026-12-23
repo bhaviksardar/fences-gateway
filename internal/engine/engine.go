@@ -15,6 +15,7 @@ import (
 	"log/slog"
 	"maps"
 	"math"
+	"regexp"
 	"slices"
 	"strings"
 	gosync "sync"
@@ -153,6 +154,29 @@ func (e *Engine) Unauthenticated(req policy.Request) {
 	(&Call{e: e, ev: e.event(req, policy.Decision{Decision: decisions.Unauthenticated, Reason: "unknown credential"})}).Done("", nil, 0)
 }
 
+type traceKey struct{}
+
+// traceparentRE is a W3C traceparent: version 00, a 32-hex trace id (not all zeros), a 16-hex parent id, flags.
+var traceparentRE = regexp.MustCompile(`^00-([0-9a-f]{32})-[0-9a-f]{16}-[0-9a-f]{2}$`)
+
+// TraceID is the trace id of a W3C traceparent header, or "" if it isn't a valid one.
+func TraceID(traceparent string) string {
+	m := traceparentRE.FindStringSubmatch(strings.TrimSpace(traceparent))
+	if m == nil || m[1] == strings.Repeat("0", 32) {
+		return ""
+	}
+	return m[1]
+}
+
+// WithTrace carries a request's traceparent to its decision event. It's kept out of the policy request on purpose:
+// a trace id is recorded, never decided on.
+func WithTrace(ctx context.Context, traceparent string) context.Context {
+	if id := TraceID(traceparent); id != "" {
+		return context.WithValue(ctx, traceKey{}, id)
+	}
+	return ctx
+}
+
 // Decide decides req (agent, on, at and the subject's fields), waiting for an approval if the policy asks for one.
 // Call Done on the result once the request has been forwarded, or straight away if it wasn't.
 func (e *Engine) Decide(ctx context.Context, req policy.Request) *Call {
@@ -174,6 +198,7 @@ func (e *Engine) Decide(ctx context.Context, req policy.Request) *Call {
 
 	c := &Call{Decision: d, e: e, req: req, ev: e.event(req, d)}
 	c.ev.Degraded = degraded
+	c.ev.TraceID, _ = ctx.Value(traceKey{}).(string)
 	if approvalID != "" {
 		c.ev.ApprovalID = &approvalID
 	}

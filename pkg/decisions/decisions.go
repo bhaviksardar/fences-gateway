@@ -35,6 +35,7 @@ type Event struct {
 	Reason         *string  `json:"reason"`
 	BundleVersion  int64    `json:"bundle_version"`
 	Degraded       bool     `json:"degraded"`
+	TraceID        string   `json:"trace_id,omitempty"`   // the request's W3C trace id, recorded only: never decided on
 	WouldHave      any      `json:"would_have,omitempty"` // learning mode: the policy.Decision it would have been
 	ApprovalID     *string  `json:"approval_id"`
 	LatencyMS      float64  `json:"latency_ms"`

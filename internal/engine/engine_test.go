@@ -283,3 +283,31 @@ func TestLearningEndsWithoutThePlatform(t *testing.T) {
 		t.Fatalf("after its end, with no platform to ask: %+v", c.Decision)
 	}
 }
+
+// A request's traceparent is recorded on its decision event, never put where the policy could decide on it
+func TestTraceIsRecordedNotDecided(t *testing.T) {
+	for in, want := range map[string]string{
+		"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01": "4bf92f3577b34da6a3ce929d0e0e4736",
+		"00-00000000000000000000000000000000-00f067aa0ba902b7-01": "", // all zeros: invalid
+		"00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01": "", // uppercase: invalid
+		"zz-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01": "",
+		"4bf92f3577b34da6a3ce929d0e0e4736":                        "",
+		"":                                                        "",
+	} {
+		if got := TraceID(in); got != want {
+			t.Errorf("TraceID(%q) = %q, want %q", in, got, want)
+		}
+	}
+	e := newEngine(t)
+	req := policy.Request{"agent": "a", "on": "http", "at": 1793610000.0, "method": "GET", "path": "/x"}
+	c := e.Decide(WithTrace(context.Background(), "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"), req)
+	if c.ev.TraceID != "4bf92f3577b34da6a3ce929d0e0e4736" {
+		t.Errorf("event trace id: %q", c.ev.TraceID)
+	}
+	if _, ok := req["trace_id"]; ok {
+		t.Error("the policy request must not carry the trace")
+	}
+	if c := e.Decide(context.Background(), req); c.ev.TraceID != "" {
+		t.Errorf("no traceparent, no trace id: %q", c.ev.TraceID)
+	}
+}

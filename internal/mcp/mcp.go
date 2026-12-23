@@ -122,7 +122,7 @@ func (g *Gateway) middleware(upstream string) sdk.Middleware {
 			if method == "tools/list" {
 				return g.listTools(ctx, agent, upstream)
 			}
-			return g.callTool(ctx, agent, upstream, req.GetParams().(*sdk.CallToolParamsRaw))
+			return g.callTool(engine.WithTrace(ctx, header.Get("traceparent")), agent, upstream, req.GetParams().(*sdk.CallToolParamsRaw), header.Get("traceparent"))
 		}
 	}
 }
@@ -149,7 +149,7 @@ func (g *Gateway) listTools(ctx context.Context, agent, upstream string) (*sdk.L
 	return out, nil
 }
 
-func (g *Gateway) callTool(ctx context.Context, agent, upstream string, p *sdk.CallToolParamsRaw) (*sdk.CallToolResult, error) {
+func (g *Gateway) callTool(ctx context.Context, agent, upstream string, p *sdk.CallToolParamsRaw, traceparent string) (*sdk.CallToolResult, error) {
 	args := map[string]any{}
 	if len(p.Arguments) > 0 && string(p.Arguments) != "null" {
 		var err error
@@ -163,7 +163,7 @@ func (g *Gateway) callTool(ctx context.Context, agent, upstream string, p *sdk.C
 		return &sdk.CallToolResult{IsError: true, Content: []sdk.Content{&sdk.TextContent{Text: call.Message()}}}, nil
 	}
 	start := time.Now()
-	res, err := g.forward(ctx, upstream, p)
+	res, err := g.forward(ctx, upstream, p, traceparent)
 	status := "ok"
 	if err != nil || res.IsError {
 		status = "error"
@@ -172,14 +172,18 @@ func (g *Gateway) callTool(ctx context.Context, agent, upstream string, p *sdk.C
 	return res, err
 }
 
-func (g *Gateway) forward(ctx context.Context, upstream string, p *sdk.CallToolParamsRaw) (*sdk.CallToolResult, error) {
+func (g *Gateway) forward(ctx context.Context, upstream string, p *sdk.CallToolParamsRaw, traceparent string) (*sdk.CallToolResult, error) {
 	s, err := g.session(ctx, upstream)
 	if err != nil {
 		return nil, err
 	}
 	ctx, cancel := context.WithTimeout(ctx, CallTimeout)
 	defer cancel()
-	res, err := s.CallTool(ctx, &sdk.CallToolParams{Name: p.Name, Arguments: p.Arguments})
+	params := &sdk.CallToolParams{Name: p.Name, Arguments: p.Arguments}
+	if engine.TraceID(traceparent) != "" { // the gateway's own session to the upstream: the agent's trace goes with the call
+		params.Meta = sdk.Meta{"traceparent": traceparent}
+	}
+	res, err := s.CallTool(ctx, params)
 	if err != nil {
 		if ctx.Err() == nil {
 			g.drop(upstream, s) // the session may be broken: reconnect next time
@@ -200,7 +204,9 @@ func (g *Gateway) session(ctx context.Context, upstream string) (*sdk.ClientSess
 	u := g.Upstreams[upstream]
 	client := sdk.NewClient(&sdk.Implementation{Name: "fences-gateway", Version: g.Engine.Version}, &sdk.ClientOptions{
 		// its tools changed: list them again (in a goroutine: session holds g.mu while connecting)
-		ToolListChangedHandler: func(context.Context, *sdk.ToolListChangedRequest) { go g.refreshCatalog(context.Background(), upstream) },
+		ToolListChangedHandler: func(context.Context, *sdk.ToolListChangedRequest) {
+			go g.refreshCatalog(context.Background(), upstream)
+		},
 	})
 	// ponytail: holds g.mu while connecting, so one slow upstream delays first connections to the others
 	// Not the agent's request context: the session outlives the request that opened it

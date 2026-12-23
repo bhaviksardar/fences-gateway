@@ -159,6 +159,7 @@ One event for every request the gateway decides. Events go into a local SQLite q
 | `arguments` | Argument (or body field) **names only**, by default. With `report_argument_values: true` in the gateway's config, it's an object of the values instead. Names and values are each clipped to 300 characters. |
 | `decision`, `rule`, `reason` | From the rules spec, plus `unauthenticated` (unknown credential). |
 | `degraded` | `true` if the fail mode decided this, not the policy (see Fail mode). |
+| `trace_id` | The W3C trace id of the request's `traceparent` header (32 lowercase hex), if it carried a valid one. Recorded, passed through to the upstream with the header, and never used to decide anything. |
 | `would_have` | Only in learning mode (rules spec, Deciding step 8): `{decision, rule, reason}`, what the policy would have decided. The call was allowed and forwarded. |
 | `latency_ms` | Time the gateway added: policy, queue and bookkeeping. It doesn't include the upstream. |
 | `upstream_status` | `ok` or `error` for MCP, the status code for HTTP, `null` for a k8s admission or when the call wasn't forwarded. |
@@ -259,6 +260,7 @@ A decision made by the fail mode, not the policy, is reported with `degraded: tr
 
 ## Changes to this file
 
+- **Unreleased:** decision events may carry `trace_id`, from the request's `traceparent`.
 - **Unreleased:** decision events may carry `would_have` (learning mode).
 - **Unreleased:** sync may carry `catalogs`, each upstream's tool list, sent when it changes (see Sync).
 - **Unreleased:** events for agents a gateway doesn't serve are skipped, not the batch; other 4xx answers drop a batch; event and batch size limits.

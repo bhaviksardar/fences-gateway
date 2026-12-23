@@ -32,7 +32,7 @@ const (
 // Policy is a parsed, validated policy. Build one with Parse: Decide relies on what Parse checks and compiles, and
 // panics on a Policy built any other way. A parsed Policy is safe for concurrent use.
 type Policy struct {
-	Default     string   `json:"default,omitempty"`
+	Default     string     `json:"default,omitempty"`
 	Quarantined []string   `json:"quarantined,omitempty"`
 	Rules       []Rule     `json:"rules,omitempty"`
 	Learning    []Learning `json:"learning,omitempty"`
@@ -370,7 +370,9 @@ func (p *Policy) decideRules(req Request, counts Counts, approved bool) Decision
 			hits = append(hits, r)
 		}
 	}
-	out := func(decision string, r *Rule) Decision { return Decision{Decision: decision, Rule: r.ID, Reason: r.Reason} }
+	out := func(decision string, r *Rule) Decision {
+		return Decision{Decision: decision, Rule: r.ID, Reason: r.Reason}
+	}
 
 	var passing []*Rule
 	for _, r := range hits {

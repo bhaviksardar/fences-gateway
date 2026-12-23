@@ -99,7 +99,7 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request) {
 		req["body"] = body
 	}
 
-	call := p.Engine.Decide(r.Context(), req)
+	call := p.Engine.Decide(engine.WithTrace(r.Context(), r.Header.Get("traceparent")), req) // the header itself is forwarded
 	if !call.Allowed() {
 		call.Done(name, nil, 0)
 		code := http.StatusForbidden

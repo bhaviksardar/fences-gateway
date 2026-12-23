@@ -70,6 +70,19 @@ Sent when a `@governed` function is called, before any agent code runs.
 | `budget_usd`, `max_iterations`, `max_duration_ms`, `max_tokens` | The limits in code. `max_tokens: 0` means no limit. The server caps each at the key's ceiling. Each may be `null`: not set in code (see "Limits owned by the dashboard") |
 | `context` | Optional. String → string, at most 32 keys, values up to 256 chars, already through the SDK's redact hook. Set by `init(environment=, release=)` and `agentfences.context(...)`. The server stores it on the run and lets the dashboard filter by it |
 
+**Handoffs between agents.** When one governed agent hands work to another, the run that receives it names the run that sent it, in `context`, under two reserved keys:
+
+| Key | Value |
+|---|---|
+| `fences.parent_run_id` | The sending run's `run_id` |
+| `fences.trace_id` | The W3C trace id the work carries: 32 lowercase hex characters, not all zeros |
+
+Over HTTP the sender adds two headers to its outgoing call (`agentfences.handoff_headers()` / `handoffHeaders()`), and the receiver reads them into its run (`@governed(parent=...)` / `governed({parent})`, or a helper that takes the incoming headers):
+- `traceparent`: W3C Trace Context, `00-<trace id>-<span id>-01`. A sender that already has a trace keeps its trace id; one without starts a new one.
+- `X-Fences-Parent-Run`: the sending run's `run_id`.
+
+The keys are ordinary context, so an older server stores them and nothing else changes. A server that knows them links the run to its parent only if the parent is a run of the **same team**; otherwise it keeps the run unlinked. A link is what the agent said, never proof: anything that can call the receiver can set the headers. Nothing is decided from it. Approval before a handoff and a budget across a chain will need the receiver's own guard or gateway to enforce them, never the header.
+
 **Response** `200 {"ok": true, "limits": {"budget_usd": 0.5, "max_iterations": 100, "max_duration_ms": 300000, "max_tokens": 0}}`: the run's effective limits after capping.
 The SDK adopts `limits`, so its local fallback (when the server is unreachable later) enforces the same numbers as the server. `budget_usd: null` means the run is unlimited in spend.
 
@@ -369,6 +382,7 @@ New breach types need a message and system prompt in the SDK (`_make_breach_resu
 
 ## Changes to this file
 
+- **Unreleased:** handoffs: the reserved context keys `fences.parent_run_id` and `fences.trace_id`, and the `traceparent` and `X-Fences-Parent-Run` headers between agents (see `POST /api/runs/start`).
 - **0.9.2 (unreleased):** how the SDKs read replies, with no change to the wire format. A malformed command (an unknown shape, a non-string `run_id`) is skipped, and the commands after it still apply. A breach is kept only if `breach_type` is a string, and only `ok: true` clears one. Limits must be finite numbers. An approval is granted only by `granted: true`, and `amount_usd` raises the budget only if it's a finite number above 0. A guarded tool interrupted by a stop, a halt or an abort settles with `outcome: "unknown"` and its full `cost_usd`, as a timeout already did. An approval request shows every argument: a long value is cut, never a later argument; control and format characters are escaped; the text is at most 2,000 characters. SDK-only, alongside: a checkpoint releases only the hold of the model call it records, sub-agents run through `Agent.as_tool` count against the run's budget, a halted run can't make model calls, and the LangChain handler raises a run-start refusal.
 - **0.9.1 (released 2026-10-18):** the SDKs refuse a plain-HTTP endpoint that isn't on the same machine (`localhost`, `127.0.0.1`, `::1`) unless `allow_http=True` / `allowHttp: true`, and any endpoint with a username or a backslash; they don't follow redirects (a 3xx reads as no answer, so the API key never goes to another host); and they ignore a null `budget_usd` in a reply for a run whose code set a budget (a number still applies, so a raise from the dashboard works as before). A guarded tool's approval request reads `tool({"arg": value, ...})`, as JSON, in both SDKs (Python sent `tool(arg='value', ...)`). Python needs `requests>=2.32.3`.
 - **0.9.0 (Python released 2026-10-17):** tool call spans carry argument names by default, not values (`init(tool_arguments="full")` / `toolArguments: "full"` restores them); guard checks and approval requests still send the values. Checkpoints carry an optional `step_id` (32 hex characters, unique within the run); a server that supports it counts a repeated `(run_id, step_id)` once, returns the run's current totals (or its breach), and echoes `step_id` in the reply. The SDK retries a checkpoint once after a connection error only after seeing that echo. Guard calls are retried once after a connection error under their `guard_id`. SDK-only, alongside: a circuit breaker on calls to Fences, and heartbeat backoff with jitter.
