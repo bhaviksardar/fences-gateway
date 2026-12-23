@@ -680,11 +680,16 @@ func noRepeats(dec *json.Decoder) error {
 }
 
 // Health is the health object for sync (spec/PROTOCOL-GATEWAY.md, Sync).
+// Supports names what this gateway understands beyond the first protocol, for health: the platform sends a bundle
+// field only to gateways that list it, since an older one refuses a policy with a field it doesn't know.
+var Supports = []string{"catalogs", "learning"}
+
 func (e *Engine) Health() map[string]any {
 	perS, p99, upstreamErrors, uptime := e.stats.read()
 	h := map[string]any{
 		"version": e.Version, "uptime_s": math.Round(uptime.Seconds()), "queue_depth": e.Queue.Depth(),
 		"dropped_events": e.Queue.Dropped(), "decisions_per_s": perS, "p99_added_ms": p99, "upstream_errors": upstreamErrors,
+		"supports": Supports,
 	}
 	if e.Shared != nil {
 		e.mu.Lock()

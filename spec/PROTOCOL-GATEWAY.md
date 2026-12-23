@@ -76,6 +76,7 @@ This is the gateway's heartbeat and bundle pull in one request. It's sent every 
 {"bundle": {...}, "commands": [...]}
 ```
 - `bundle` is present only when the platform has a newer version than `bundle_version`.
+- `health.supports` lists what the gateway understands beyond the first version of this protocol: `catalogs`, `learning`. The platform puts a policy's `learning` only in bundles for gateways that list `learning` (an older one refuses a policy with a field it doesn't know, and keeps its last bundle).
 - `commands` works as in PROTOCOL.md: commands are derived from state and re-sent until the gateway acknowledges them.
 
 **Tool catalogs.** A gateway serving MCP upstreams reports what each one lists, so the platform knows a tool exists before an agent calls it:
