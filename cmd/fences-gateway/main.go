@@ -199,6 +199,7 @@ func run(ctx context.Context, path string, ready chan<- string) error {
 	}
 	syncer := &sync.Syncer{Client: client, Store: store, Health: eng.Health, Apply: eng.Apply, Urgent: eng.Approvals.Pending}
 	gw := &mcp.Gateway{Engine: eng, Upstreams: cfg.Upstreams}
+	syncer.Catalogs, syncer.CatalogsSent = gw.Catalogs, gw.CatalogsSent
 	defer gw.Close()
 
 	mux := http.NewServeMux()

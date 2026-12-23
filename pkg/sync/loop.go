@@ -61,6 +61,26 @@ func (a Ack) MarshalJSON() ([]byte, error) {
 	return json.Marshal(m)
 }
 
+// Catalog is what an MCP upstream lists (spec, Sync: Tool catalogs). It's the upstream's word, sent to be shown,
+// never to decide with.
+type Catalog struct {
+	Upstream  string        `json:"upstream"`
+	ListedAt  float64       `json:"listed_at"`
+	Digest    string        `json:"digest"`
+	Truncated bool          `json:"truncated"`
+	Tools     []CatalogTool `json:"tools"`
+}
+
+// CatalogTool is one listed tool: its name, its description (cut to 1000 characters) and its input names.
+type CatalogTool struct {
+	Name        string   `json:"name"`
+	Description string   `json:"description"`
+	Inputs      []string `json:"inputs"`
+}
+
+// MaxCatalogs is how many catalogs one sync carries.
+const MaxCatalogs = 64
+
 // Syncer runs the sync loop: a heartbeat with health and acks, a newer bundle when there is one, and commands.
 type Syncer struct {
 	Client *Client
@@ -71,6 +91,10 @@ type Syncer struct {
 	// sync, as often as the platform re-sends it. It runs inside the sync loop, so it must not block: start slow work
 	// (a containment action) in a goroutine and report the result with Ack.
 	Apply func(Command)
+	// Catalogs returns the tool catalogs the platform hasn't had yet (optional), and CatalogsSent is told which a sync
+	// carried, once it succeeds. A sync carries at most MaxCatalogs.
+	Catalogs     func() []Catalog
+	CatalogsSent func([]Catalog)
 	// Urgent says an approval is pending, so the next sync comes in 2 s rather than sync_interval_s.
 	Urgent func() bool
 	Log    *slog.Logger
@@ -179,8 +203,20 @@ func (s *Syncer) Once(ctx context.Context) error {
 		Commands []json.RawMessage `json:"commands"`
 	}
 	req := map[string]any{"bundle_version": version, "acks": append([]Ack{}, acks...), "health": health}
+	var catalogs []Catalog
+	if s.Catalogs != nil {
+		if catalogs = s.Catalogs(); len(catalogs) > MaxCatalogs {
+			catalogs = catalogs[:MaxCatalogs] // the rest go with the next sync
+		}
+		if len(catalogs) > 0 {
+			req["catalogs"] = catalogs
+		}
+	}
 	if err := s.Client.Post(ctx, "/api/gateways/sync", req, &reply); err != nil {
 		return err
+	}
+	if len(catalogs) > 0 && s.CatalogsSent != nil {
+		s.CatalogsSent(catalogs)
 	}
 	s.mu.Lock()
 	s.acks = s.acks[len(acks):] // sent; acks added meanwhile wait for the next sync

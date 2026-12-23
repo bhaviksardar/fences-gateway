@@ -78,6 +78,23 @@ This is the gateway's heartbeat and bundle pull in one request. It's sent every 
 - `bundle` is present only when the platform has a newer version than `bundle_version`.
 - `commands` works as in PROTOCOL.md: commands are derived from state and re-sent until the gateway acknowledges them.
 
+**Tool catalogs.** A gateway serving MCP upstreams reports what each one lists, so the platform knows a tool exists before an agent calls it:
+
+```json
+{"bundle_version": 41, "acks": [], "health": {...},
+ "catalogs": [{"upstream": "crm", "listed_at": 1793610000.5, "digest": "3f2a...", "truncated": false,
+               "tools": [{"name": "get_ticket", "description": "Reads a ticket", "inputs": ["id"]},
+                         {"name": "delete_ticket", "description": "", "inputs": ["id", "reason"]}]}]}
+```
+
+- The gateway lists an upstream's tools (`tools/list`, every page) at start, when the upstream sends `notifications/tools/list_changed`, and every 10 minutes.
+- It sends an upstream's catalog only when its `digest` differs from the last one a sync carried successfully. After a restart it sends each once.
+- `digest` is the lowercase hex SHA-256 of the catalog's `tools`, sorted by `name`, as compact JSON. The platform treats it as opaque.
+- `inputs` are the top-level property names of the tool's `inputSchema`. Nothing else from the schema is sent.
+- Limits: 64 catalogs a sync, 500 tools a catalog, a `name` of 200 characters, a `description` cut to 1000 characters, 100 `inputs` of 100 characters each. A catalog with more tools sends the first 500 by name and `truncated: true`.
+- `catalogs` is optional. A platform that doesn't know it ignores it. The platform drops a catalog it can't read, never the sync.
+- **The catalog is the upstream's word.** Names, descriptions and annotations may be hostile. Neither side decides anything from them: the platform may *propose* access from tool names for a person to review, shows descriptions as text, and never gives them to a model as instructions. `tools/list` filtering still uses names and the policy only.
+
 **When it fails** (network error, `429`, `5xx`), the gateway retries with exponential backoff: 1 s, doubling, up to 5 minutes, with full jitter. After 5 failures in a row, the circuit opens and the gateway tries once a minute until a sync succeeds. Throughout, it keeps enforcing its last good bundle (see Fail mode).
 
 ## Bundles
@@ -240,5 +257,6 @@ A decision made by the fail mode, not the policy, is reported with `degraded: tr
 
 ## Changes to this file
 
+- **Unreleased:** sync may carry `catalogs`, each upstream's tool list, sent when it changes (see Sync).
 - **Unreleased:** events for agents a gateway doesn't serve are skipped, not the batch; other 4xx answers drop a batch; event and batch size limits.
 - **Unreleased:** first version: enrollment, signed requests, sync, bundles, decision events, approvals, `quarantine` and `approval` commands, fail mode.

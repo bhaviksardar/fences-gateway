@@ -49,6 +49,7 @@ type Gateway struct {
 	openedMu gosync.Mutex                  // not mu: that's held while connecting to an upstream
 	opened   map[string]int                // agent → sessions it opened this minute
 	minute   int64
+	catalogState
 }
 
 // newSession counts a session an agent opens, and says whether it's within NewSessionsPerMinute.
@@ -197,7 +198,10 @@ func (g *Gateway) session(ctx context.Context, upstream string) (*sdk.ClientSess
 		return s, nil
 	}
 	u := g.Upstreams[upstream]
-	client := sdk.NewClient(&sdk.Implementation{Name: "fences-gateway", Version: g.Engine.Version}, nil)
+	client := sdk.NewClient(&sdk.Implementation{Name: "fences-gateway", Version: g.Engine.Version}, &sdk.ClientOptions{
+		// its tools changed: list them again (in a goroutine: session holds g.mu while connecting)
+		ToolListChangedHandler: func(context.Context, *sdk.ToolListChangedRequest) { go g.refreshCatalog(context.Background(), upstream) },
+	})
 	// ponytail: holds g.mu while connecting, so one slow upstream delays first connections to the others
 	// Not the agent's request context: the session outlives the request that opened it
 	s, err := client.Connect(context.WithoutCancel(ctx), &sdk.StreamableClientTransport{

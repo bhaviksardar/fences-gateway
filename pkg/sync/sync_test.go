@@ -169,6 +169,28 @@ func TestSync(t *testing.T) {
 		last["acks"].([]any)[0].(map[string]any)["containment"] != "ok" {
 		t.Fatalf("sync request: %v", last)
 	}
+	if _, ok := last["catalogs"]; ok {
+		t.Fatalf("no catalogs to send, none sent: %v", last)
+	}
+
+	// Catalogs: sent with a sync, and marked sent only once it succeeds
+	pending := []Catalog{{Upstream: "crm", Digest: "d1", Tools: []CatalogTool{{Name: "get_ticket", Inputs: []string{"id"}}}}}
+	var sent []Catalog
+	s.Catalogs, s.CatalogsSent = func() []Catalog { return pending }, func(cs []Catalog) { sent = cs }
+	p.mu.Lock()
+	p.syncFails = 1
+	p.mu.Unlock()
+	if s.Once(ctx) == nil || sent != nil {
+		t.Fatalf("a failed sync: nothing marked sent, %v", sent)
+	}
+	if err := s.Once(ctx); err != nil || len(sent) != 1 {
+		t.Fatalf("sent: %v %v", err, sent)
+	}
+	cat := p.syncs[len(p.syncs)-1]["catalogs"].([]any)[0].(map[string]any)
+	if cat["upstream"] != "crm" || cat["digest"] != "d1" || cat["tools"].([]any)[0].(map[string]any)["name"] != "get_ticket" {
+		t.Fatalf("catalog sent: %v", cat)
+	}
+	s.Catalogs, s.CatalogsSent = nil, nil
 
 	// Failures back off; a refused key (401) is retried at the slow pace, and recovers once accepted again
 	firstBackoff, openCircuit, revokedLog = time.Millisecond, 5*time.Millisecond, 20*time.Millisecond

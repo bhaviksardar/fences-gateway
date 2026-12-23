@@ -4,6 +4,8 @@ Changes to `spec/` and `pkg/` are listed here, because other repos pin them: `fe
 
 ## Unreleased
 
+- `spec/PROTOCOL-GATEWAY.md` **(edge)**: sync may carry `catalogs`: what each MCP upstream lists (name, description, input names), sent only when its digest changes, with limits. It's the upstream's word: nothing is decided from it. The platform proposes access from tool names for an owner to review. `internal/mcp` lists each upstream at start, every 10 minutes (`CatalogEvery`) and on `tools/list_changed`; `pkg/sync` adds `Catalog`, `Syncer.Catalogs` and `Syncer.CatalogsSent` (optional: an edge that sets neither sends none).
+
 Fixes from a security audit of 0.1.0. Each was reproduced first:
 - `spec/rules/README.md`, `internal/proxy` **(edge)**: an `http` path with a `.` or `..` segment, a backslash or a NUL is refused. Before, `/public/%2e%2e/admin` was decided as `/public/../admin`, which matched a `/public/*` allow rule, and the API served `/admin`.
 - `spec/rules/README.md`, `pkg/policy`, `internal/engine` **(edge)**:
