@@ -8,7 +8,8 @@
   "properties": {
     "default": {"enum": ["allow", "deny"], "default": "deny"},
     "quarantined": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
-    "rules": {"type": "array", "items": {"$ref": "#/$defs/rule"}}
+    "rules": {"type": "array", "items": {"$ref": "#/$defs/rule"}},
+    "learning": {"type": "array", "items": {"$ref": "#/$defs/learning"}}
   },
   "$defs": {
     "rule": {
@@ -26,6 +27,12 @@
         "reason": {"type": "string", "maxLength": 500},
         "on_unavailable": {"enum": ["allow", "deny"], "default": "deny"}
       }
+    },
+    "learning": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["agent", "server", "until"],
+      "properties": {"agent": {"type": "string", "minLength": 1}, "server": {"type": "string", "minLength": 1}, "until": {"type": "number"}}
     },
     "field": {"type": "string", "pattern": "^[^.]+(\\.[^.]+)*$"},
     "condition": {

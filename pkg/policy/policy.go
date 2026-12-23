@@ -33,8 +33,16 @@ const (
 // panics on a Policy built any other way. A parsed Policy is safe for concurrent use.
 type Policy struct {
 	Default     string   `json:"default,omitempty"`
-	Quarantined []string `json:"quarantined,omitempty"`
-	Rules       []Rule   `json:"rules,omitempty"`
+	Quarantined []string   `json:"quarantined,omitempty"`
+	Rules       []Rule     `json:"rules,omitempty"`
+	Learning    []Learning `json:"learning,omitempty"`
+}
+
+// Learning puts an agent's MCP calls to one server in learning mode until Until (spec/rules/README.md, Deciding step 8).
+type Learning struct {
+	Agent  string  `json:"agent"`
+	Server string  `json:"server"`
+	Until  float64 `json:"until"`
 }
 
 // Rule is one rule of a policy (spec/rules/README.md, Rules).
@@ -88,9 +96,10 @@ type Request = map[string]any
 // Decision is the engine's answer. Rule is the id of the rule that decided it, "" when none did (quarantine or the
 // policy's default).
 type Decision struct {
-	Decision string `json:"decision"`
-	Rule     string `json:"rule,omitempty"`
-	Reason   string `json:"reason,omitempty"`
+	Decision  string    `json:"decision"`
+	Rule      string    `json:"rule,omitempty"`
+	Reason    string    `json:"reason,omitempty"`
+	WouldHave *Decision `json:"would_have,omitempty"` // learning mode let it through: what it would have been
 }
 
 var (
@@ -125,6 +134,11 @@ func Parse(data []byte) (*Policy, error) {
 func (p *Policy) compile() error {
 	if p.Default != "" && p.Default != Allow && p.Default != Deny {
 		return fmt.Errorf("bad default %q", p.Default)
+	}
+	for _, l := range p.Learning {
+		if l.Agent == "" || l.Server == "" {
+			return fmt.Errorf("a learning entry needs an agent and a server")
+		}
 	}
 	// Sorted by id, so the rules that match come out in the order Decide reports them (spec/rules, Deciding)
 	slices.SortFunc(p.Rules, func(a, b Rule) int { return strings.Compare(a.ID, b.ID) })
@@ -324,13 +338,39 @@ func (p *Policy) DecideCounts(req Request, counts Counts, approved bool) Decisio
 	if slices.Contains(p.Quarantined, agent) {
 		return Decision{Decision: Deny, Reason: agent + " is quarantined"}
 	}
+	d := p.decideRules(req, counts, approved)
+	if (d.Decision == RequireApproval || d.Decision == Deny && d.Rule == "") && p.learns(req, true) {
+		return Decision{Decision: Allow, Reason: "learning", WouldHave: &d}
+	}
+	return d
+}
+
+// learns says whether req is in learning mode: an MCP call by an agent to a server with a learning entry, before its
+// end. With timed false, "at" isn't needed (Possible: a tools/list).
+func (p *Policy) learns(req Request, timed bool) bool {
+	if on, _ := req["on"].(string); on != "mcp" {
+		return false
+	}
+	agent, _ := req["agent"].(string)
+	server, _ := req["server"].(string)
+	at, ok := number(req["at"])
+	for _, l := range p.Learning {
+		if l.Agent == agent && l.Server == server && (ok && at < l.Until || !timed && !ok) {
+			return true
+		}
+	}
+	return false
+}
+
+// decideRules is Deciding, steps 2-7.
+func (p *Policy) decideRules(req Request, counts Counts, approved bool) Decision {
 	var hits []*Rule
 	for i := range p.Rules {
 		if r := &p.Rules[i]; r.matches(req) {
 			hits = append(hits, r)
 		}
 	}
-	out := func(decision string, r *Rule) Decision { return Decision{decision, r.ID, r.Reason} }
+	out := func(decision string, r *Rule) Decision { return Decision{Decision: decision, Rule: r.ID, Reason: r.Reason} }
 
 	var passing []*Rule
 	for _, r := range hits {
@@ -369,7 +409,7 @@ func (p *Policy) Possible(req Request) bool {
 	if slices.Contains(p.Quarantined, agent) {
 		return false
 	}
-	possible := p.Default == Allow
+	possible := p.Default == Allow || p.learns(req, false)
 	for i := range p.Rules {
 		r := &p.Rules[i]
 		if r.On != on || len(r.Agents) > 0 && !slices.Contains(r.Agents, agent) {

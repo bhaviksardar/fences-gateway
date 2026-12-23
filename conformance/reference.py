@@ -27,6 +27,10 @@ class PolicyError(ValueError):
 def validate(policy: dict) -> None:
     if policy.get("default", "deny") not in ("allow", "deny"):
         raise PolicyError(f"bad default {policy.get('default')!r}")
+    for x in policy.get("learning", []):
+        if set(x) != {"agent", "server", "until"} or not (isinstance(x["agent"], str) and x["agent"]) or not (isinstance(x["server"], str) and x["server"]) \
+                or isinstance(x["until"], bool) or not isinstance(x["until"], (int, float)):
+            raise PolicyError(f"bad learning entry {x!r}")
     seen = set()
     for r in policy.get("rules", []):
         if not isinstance(r.get("id"), str) or not RULE_ID.fullmatch(r["id"]):
@@ -129,6 +133,17 @@ def over_limit(rule: dict, request: dict, history: list) -> bool:
 
 
 def decide(policy: dict, request: dict, history: list = (), approved: bool = False) -> dict:
+    d = decide_rules(policy, request, history, approved)
+    at = number(request.get("at"))
+    if (d["decision"] == "require_approval" or (d["decision"] == "deny" and d["rule"] is None and request.get("agent") not in policy.get("quarantined", []))) \
+            and request.get("on") == "mcp" and at is not None and any(
+                x["agent"] == request.get("agent") and x["server"] == request.get("server") and at < x["until"] for x in policy.get("learning", [])):
+        return {"decision": "allow", "rule": None, "reason": "learning", "would_have": d}
+    return d
+
+
+def decide_rules(policy: dict, request: dict, history: list = (), approved: bool = False) -> dict:
+    """Deciding, steps 1-7."""
     validate(policy)
     if request.get("agent") in policy.get("quarantined", []):
         return {"decision": "deny", "rule": None, "reason": f"{request.get('agent')} is quarantined"}

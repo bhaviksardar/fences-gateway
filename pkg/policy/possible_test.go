@@ -35,3 +35,18 @@ func TestPossible(t *testing.T) {
 		t.Error("default allow: possible unless a deny always matches")
 	}
 }
+
+// tools/list in learning mode shows what learning would let through, and still hides a tool a deny rule certainly stops
+func TestPossibleWhileLearning(t *testing.T) {
+	p, err := Parse([]byte(`{"rules": [{"id": "no-del", "on": "mcp", "effect": "deny", "where": [{"field": "tool", "op": "is", "value": "delete"}]}],
+		"learning": [{"agent": "a", "server": "crm", "until": 1793610000}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := func(tool string, at float64) Request {
+		return Request{"agent": "a", "on": "mcp", "server": "crm", "tool": tool, "at": at}
+	}
+	if !p.Possible(req("close", 1793609999)) || p.Possible(req("delete", 1793609999)) || p.Possible(req("close", 1793610000)) {
+		t.Error("learning: shown until its end; a deny rule's tool hidden")
+	}
+}

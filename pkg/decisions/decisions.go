@@ -35,6 +35,7 @@ type Event struct {
 	Reason         *string  `json:"reason"`
 	BundleVersion  int64    `json:"bundle_version"`
 	Degraded       bool     `json:"degraded"`
+	WouldHave      any      `json:"would_have,omitempty"` // learning mode: the policy.Decision it would have been
 	ApprovalID     *string  `json:"approval_id"`
 	LatencyMS      float64  `json:"latency_ms"`
 	UpstreamStatus any      `json:"upstream_status"` // "ok" or "error" for MCP, the status code for HTTP, nil if not forwarded

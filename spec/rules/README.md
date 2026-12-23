@@ -23,6 +23,9 @@ Conditions use the same shape as the dashboard's incident rules (`where: [{field
 | `default` | `allow` or `deny`: the decision when no rule matches. **Absent means `deny`.** |
 | `quarantined` | Agent names. Every request from them is denied, whatever the rules say. |
 | `rules` | List of rules, below. Order doesn't matter. |
+| `learning` | Optional. Entries `{"agent", "server", "until"}`: that agent's MCP calls to that server are in **learning mode** until `until` (Unix seconds), as the engine's own clock reads it. See Deciding, step 8. |
+
+**Learning mode** is a trial before a connection is enforced: requests are decided as usual, and those the policy would have stopped (asked about, or denied by the default) are let through and reported with what would have happened. A quarantine, a `deny` rule and a limit still stop a request. At `until` it ends by itself, even if the engine can't reach the platform. It isn't autonomy level "Observe", which denies everything.
 
 ## Rules
 
@@ -119,8 +122,9 @@ Given a policy, a request, the history, and whether this request has a granted a
 5. Any matching `approve` rule, and no granted approval for this request → **`require_approval`**.
 6. Any matching `allow` or `approve` rule → **`allow`**.
 7. Otherwise → `default` (`deny` when absent).
+8. Learning: if the decision is `require_approval` (step 5) or `deny` (step 7), `on` is `mcp`, and `learning` has an entry for this `agent` and the request's `server` with `at` < `until` → **`allow`**, `rule` null, `reason` `"learning"`, and `would_have` the decision it replaces (`{decision, rule, reason}`).
 
-The result is `{decision, rule, reason}`. `rule` is the `id` of the rule that decided it. When several rules decide at the same step, `rule` is the one whose `id` sorts first, so all engines report the same one. `rule` is null at steps 1 and 7.
+The result is `{decision, rule, reason}`, and `would_have` at step 8. `rule` is the `id` of the rule that decided it. When several rules decide at the same step, `rule` is the one whose `id` sorts first, so all engines report the same one. `rule` is null at steps 1 and 7.
 
 ## Possible requests
 
@@ -155,4 +159,5 @@ Spend is rounded to 9 decimal places (as Python's `round(x, 9)`) before comparin
 
 ## Changes to this file
 
+- **Unreleased:** `learning`, and Deciding step 8.
 - **Unreleased:** first version, for Fences Gateway: subjects `mcp`, `http`, `k8s`; conditions; time windows; limits; decision order; possible requests.

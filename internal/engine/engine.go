@@ -617,7 +617,17 @@ func (e *Engine) event(req policy.Request, d policy.Decision) decisions.Event {
 	if d.Reason != "" {
 		ev.Reason = &d.Reason
 	}
+	if w := d.WouldHave; w != nil {
+		ev.WouldHave = map[string]any{"decision": w.Decision, "rule": nullable(w.Rule), "reason": nullable(w.Reason)}
+	}
 	return ev
+}
+
+func nullable(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
 }
 
 // ParseObject decodes a JSON object for the policy to decide on, refusing a key repeated at any depth: parsers

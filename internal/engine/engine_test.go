@@ -256,3 +256,30 @@ func TestCountKeysAreSmall(t *testing.T) {
 		}
 	}
 }
+
+// Learning mode: what would be asked about is let through, and reported with what it would have been, without asking
+// anyone. It ends at its end time by the gateway's clock: with the platform unreachable, the call is enforced again.
+func TestLearningEndsWithoutThePlatform(t *testing.T) {
+	platform := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	url := platform.URL
+	platform.Close() // unreachable throughout
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	store := &bundle.Store{Path: filepath.Join(t.TempDir(), "b.json"), Keys: map[string]ed25519.PublicKey{"k1": pub}, GatewayID: "gw_1"}
+	signedBundle(t, store, priv, 1, `{"rules": [{"id": "ask", "on": "mcp", "effect": "approve"}],
+		"learning": [{"agent": "a", "server": "crm", "until": 1793610000}]}`)
+	q, _ := queue.Open(filepath.Join(t.TempDir(), "q.db"), 0)
+	defer q.Close()
+	_, gwKey, _ := ed25519.GenerateKey(nil)
+	e := &Engine{Store: store, Queue: q, Approvals: &approvals.Manager{Client: &sync.Client{BaseURL: url, Kind: "gateway",
+		ID: &sync.Identity{GatewayID: "gw_1", PrivateKey: gwKey}}}}
+	call := func(at float64) *Call {
+		return e.Decide(context.Background(), policy.Request{"agent": "a", "on": "mcp", "at": at, "server": "crm", "tool": "refund"})
+	}
+	c := call(1793609999)
+	if w, _ := c.ev.WouldHave.(map[string]any); !c.Allowed() || c.ev.ApprovalID != nil || w["decision"] != "require_approval" || w["rule"] != "ask" {
+		t.Fatalf("learning: %+v, event would_have %v", c.Decision, c.ev.WouldHave)
+	}
+	if c := call(1793610000); c.Allowed() || c.ev.WouldHave != nil {
+		t.Fatalf("after its end, with no platform to ask: %+v", c.Decision)
+	}
+}

@@ -1,0 +1,212 @@
+{
+ "about": "Learning mode (rules spec, Deciding step 8): until `until`, what the policy would ask about or deny by default is allowed and reported; a quarantine, a deny rule and a limit still stop it.",
+ "policy": {
+  "rules": [
+   {
+    "id": "no-delete",
+    "on": "mcp",
+    "effect": "deny",
+    "where": [
+     {
+      "field": "tool",
+      "op": "is",
+      "value": "delete_ticket"
+     }
+    ],
+    "reason": "no deletes"
+   },
+   {
+    "id": "ask-refund",
+    "on": "mcp",
+    "effect": "approve",
+    "where": [
+     {
+      "field": "tool",
+      "op": "is",
+      "value": "refund"
+     }
+    ],
+    "reason": "refunds need a person"
+   },
+   {
+    "id": "mail-cap",
+    "on": "mcp",
+    "effect": "allow",
+    "where": [
+     {
+      "field": "tool",
+      "op": "is",
+      "value": "send_mail"
+     }
+    ],
+    "limit": {
+     "window_s": 3600,
+     "max": 1
+    }
+   }
+  ],
+  "learning": [
+   {
+    "agent": "new-bot",
+    "server": "crm",
+    "until": 1793700000
+   }
+  ]
+ },
+ "cases": [
+  {
+   "name": "denied by default, let through while learning",
+   "request": {
+    "agent": "new-bot",
+    "on": "mcp",
+    "at": 1793610000,
+    "server": "crm",
+    "tool": "close_ticket"
+   },
+   "expect": {
+    "decision": "allow",
+    "rule": null,
+    "reason": "learning",
+    "would_have": {
+     "decision": "deny",
+     "rule": null,
+     "reason": null
+    }
+   }
+  },
+  {
+   "name": "asked about, let through while learning",
+   "request": {
+    "agent": "new-bot",
+    "on": "mcp",
+    "at": 1793610000,
+    "server": "crm",
+    "tool": "refund"
+   },
+   "expect": {
+    "decision": "allow",
+    "rule": null,
+    "reason": "learning",
+    "would_have": {
+     "decision": "require_approval",
+     "rule": "ask-refund",
+     "reason": "refunds need a person"
+    }
+   }
+  },
+  {
+   "name": "a deny rule still denies",
+   "request": {
+    "agent": "new-bot",
+    "on": "mcp",
+    "at": 1793610000,
+    "server": "crm",
+    "tool": "delete_ticket"
+   },
+   "expect": {
+    "decision": "deny",
+    "rule": "no-delete"
+   }
+  },
+  {
+   "name": "a limit still stops it",
+   "request": {
+    "agent": "new-bot",
+    "on": "mcp",
+    "at": 1793610000,
+    "server": "crm",
+    "tool": "send_mail"
+   },
+   "history": [
+    {
+     "agent": "new-bot",
+     "on": "mcp",
+     "at": 1793609990,
+     "server": "crm",
+     "tool": "send_mail"
+    }
+   ],
+   "expect": {
+    "decision": "rate_limited",
+    "rule": "mail-cap"
+   }
+  },
+  {
+   "name": "at the end time it's enforced",
+   "request": {
+    "agent": "new-bot",
+    "on": "mcp",
+    "at": 1793700000,
+    "server": "crm",
+    "tool": "close_ticket"
+   },
+   "expect": {
+    "decision": "deny",
+    "rule": null,
+    "reason": null
+   }
+  },
+  {
+   "name": "another server is enforced",
+   "request": {
+    "agent": "new-bot",
+    "on": "mcp",
+    "at": 1793610000,
+    "server": "mail",
+    "tool": "close_ticket"
+   },
+   "expect": {
+    "decision": "deny",
+    "rule": null
+   }
+  },
+  {
+   "name": "quarantined: denied, learning or not",
+   "policy": {
+    "quarantined": [
+     "new-bot"
+    ],
+    "learning": [
+     {
+      "agent": "new-bot",
+      "server": "crm",
+      "until": 1793700000
+     }
+    ]
+   },
+   "request": {
+    "agent": "new-bot",
+    "on": "mcp",
+    "at": 1793610000,
+    "server": "crm",
+    "tool": "get_ticket"
+   },
+   "expect": {
+    "decision": "deny",
+    "rule": null,
+    "reason": "new-bot is quarantined"
+   }
+  },
+  {
+   "name": "a learning entry without a server is invalid",
+   "policy": {
+    "learning": [
+     {
+      "agent": "new-bot",
+      "until": 1793700000
+     }
+    ]
+   },
+   "request": {
+    "agent": "new-bot",
+    "on": "mcp",
+    "at": 1793610000,
+    "server": "crm",
+    "tool": "get_ticket"
+   },
+   "expect": {
+    "error": "invalid_policy"
+   }
+  }
+ ]
+}

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 
 	"github.com/bhaviksardar/fences-gateway/pkg/policy"
@@ -51,9 +52,12 @@ func TestConformance(t *testing.T) {
 			} else {
 				d := p.Decide(c.Request, c.History, c.Approved)
 				got["decision"], got["rule"], got["reason"] = d.Decision, nullable(d.Rule), nullable(d.Reason)
+				if w := d.WouldHave; w != nil {
+					got["would_have"] = map[string]any{"decision": w.Decision, "rule": nullable(w.Rule), "reason": nullable(w.Reason)}
+				}
 			}
 			for k, want := range c.Expect {
-				if got[k] != want {
+				if !reflect.DeepEqual(got[k], want) {
 					t.Errorf("%s: %s\n  want %v\n  got  %v", filepath.Base(f), c.Name, c.Expect, got)
 					break
 				}

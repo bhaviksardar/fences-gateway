@@ -142,7 +142,7 @@ func (g *Gateway) listTools(ctx context.Context, agent, upstream string) (*sdk.L
 		}
 		// Annotations such as readOnlyHint come from the upstream and never affect a decision
 		if b != nil && !g.Engine.Quarantined(agent) &&
-			b.Policy.Possible(policy.Request{"agent": agent, "on": "mcp", "server": upstream, "tool": tool.Name}) {
+			b.Policy.Possible(policy.Request{"agent": agent, "on": "mcp", "at": now(), "server": upstream, "tool": tool.Name}) {
 			out.Tools = append(out.Tools, tool)
 		}
 	}
