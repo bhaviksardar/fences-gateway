@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -234,4 +235,115 @@ func TestChaos(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Errorf("shutdown: %v", err)
 	}
+}
+
+// TestChaosLease: a device's lease (spec/PROTOCOL-GATEWAY.md, Leases) through the whole process. The network cut, the
+// lease runs out and every call is denied; a restart while expired is still denied; the platform back, it renews the
+// bundle (the same version, re-signed) and calls go through again.
+func TestChaosLease(t *testing.T) {
+	up := sdk.NewServer(&sdk.Implementation{Name: "crm"}, nil)
+	sdk.AddTool(up, &sdk.Tool{Name: "get_ticket"}, func(context.Context, *sdk.CallToolRequest, struct{}) (*sdk.CallToolResult, any, error) {
+		return &sdk.CallToolResult{Content: []sdk.Content{&sdk.TextContent{Text: "done"}}}, nil, nil
+	})
+	upSrv := httptest.NewServer(sdk.NewStreamableHTTPHandler(func(*http.Request) *sdk.Server { return up }, nil))
+	defer upSrv.Close()
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	sum := sha256.Sum256([]byte("tok-bot"))
+	signed := func() bundle.Envelope {
+		payload := fmt.Sprintf(`{"version": 1, "gateway_id": "gw_1", "issued_at": %f, "lease_s": 3, "on_lease_expired": "deny",
+			"policy": {"default": "allow", "rules": []}, "agents": {"bot": {"credentials": [{"type": "token", "sha256": "%s"}], "upstreams": ["crm"]}}}`,
+			float64(time.Now().UnixNano())/1e9, hex.EncodeToString(sum[:]))
+		return bundle.Envelope{KeyID: "k1", Payload: base64.StdEncoding.EncodeToString([]byte(payload)),
+			Signature: base64.StdEncoding.EncodeToString(ed25519.Sign(priv, []byte(payload)))}
+	}
+	var renewals atomic.Int32
+	platform := &flaky{next: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		json.NewDecoder(r.Body).Decode(&body)
+		switch r.URL.Path {
+		case "/api/gateways/enroll":
+			json.NewEncoder(w).Encode(map[string]any{"gateway_id": "gw_1", "sync_interval_s": 0.2,
+				"signing_keys": []map[string]any{{"key_id": "k1", "public_key": []byte(pub)}}})
+		case "/api/gateways/sync": // as the platform does: a bundle when it's behind, a renewal past half its lease or once run out
+			reply := map[string]any{"commands": []any{}}
+			health, _ := body["health"].(map[string]any)
+			lease, _ := health["lease"].(map[string]any)
+			issued, _ := lease["issued_at"].(float64)
+			if body["bundle_version"].(float64) < 1 || lease["expired"] == true || float64(time.Now().UnixNano())/1e9-issued > 1.5 {
+				if body["bundle_version"].(float64) >= 1 {
+					renewals.Add(1)
+				}
+				reply["bundle"] = signed()
+			}
+			json.NewEncoder(w).Encode(reply)
+		case "/api/gateways/decisions":
+			w.Write([]byte(`{"acked_seq": 0}`))
+		}
+	})}
+	platSrv := httptest.NewServer(platform)
+	defer platSrv.Close()
+	dir := t.TempDir()
+	config := filepath.Join(dir, "config.json")
+	os.WriteFile(config, []byte(`{"platform": "`+platSrv.URL+`", "name": "lease", "data_dir": "`+filepath.Join(dir, "data")+`",
+		"listen": "127.0.0.1:0", "upstreams": {"crm": {"url": "`+upSrv.URL+`"}}}`), 0o600)
+	t.Setenv("FENCES_ENROLL_TOKEN", "fge_ok")
+	start := func() (string, context.CancelFunc, chan error) {
+		ctx, cancel := context.WithCancel(context.Background())
+		ready, done := make(chan string, 1), make(chan error, 1)
+		go func() { done <- run(ctx, config, ready) }()
+		addr := <-ready
+		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+			if resp, err := http.Get("http://" + addr + "/readyz"); err == nil && resp.StatusCode == 200 {
+				break
+			} else if time.Now().After(deadline) {
+				t.Fatal("never ready")
+			}
+		}
+		return addr, cancel, done
+	}
+	call := func(addr string) string {
+		s, err := sdk.NewClient(&sdk.Implementation{Name: "agent"}, nil).Connect(context.Background(),
+			&sdk.StreamableClientTransport{Endpoint: "http://" + addr + "/mcp/crm", HTTPClient: &http.Client{Transport: bearer("tok-bot")}}, nil)
+		if err != nil {
+			return err.Error()
+		}
+		defer s.Close()
+		res, err := s.CallTool(context.Background(), &sdk.CallToolParams{Name: "get_ticket"})
+		if err != nil {
+			return err.Error()
+		}
+		return res.Content[0].(*sdk.TextContent).Text
+	}
+
+	addr, stop, done := start()
+	time.Sleep(2 * time.Second) // past half the lease: renewed while connected, so it doesn't run out
+	if got := call(addr); got != "done" || renewals.Load() == 0 {
+		t.Fatalf("connected: %q, %d renewals", got, renewals.Load())
+	}
+	platform.down.Store(true) // the network cut
+	if got := call(addr); got != "done" {
+		t.Fatalf("just cut off, within the lease: %q", got)
+	}
+	time.Sleep(3500 * time.Millisecond)
+	if got := call(addr); !strings.Contains(got, "lease") {
+		t.Fatalf("past the lease: %q", got)
+	}
+	stop()
+	<-done
+	addr, stop, done = start() // restarted while expired, still cut off
+	if got := call(addr); !strings.Contains(got, "lease") {
+		t.Fatalf("restarted while expired: %q", got)
+	}
+	platform.down.Store(false) // reconnect: renewed, and back to deciding by the policy
+	var got string
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
+		if got = call(addr); got == "done" {
+			break
+		}
+	}
+	if got != "done" {
+		t.Fatalf("reconnected: %q", got)
+	}
+	stop()
+	<-done
 }

@@ -16,5 +16,9 @@ go test -race -run TestChaos -v ./cmd/fences-gateway/     # CI runs it with ever
 | Restart while the platform is unreachable | Serves at once from the identity and last good bundle on disk. | pass |
 | Events made while the platform was down, across the restart | Kept in the on-disk queue and shipped when the platform returns. None were lost. | pass |
 | The platform answers an approval the old process asked | The new process isn't waiting on it, so the answer is ignored, without an error. The agent asks again. | pass |
+| A device's lease (`deny`, `TestChaosLease`): connected past half of it | Renewed (the same bundle, re-signed), so it never runs out while connected. | pass |
+| The network cut, past the lease | Every call is denied: "no fresh rules from Fences for longer than the lease". | pass |
+| Restarted while expired, still cut off | Still denied: the count of time since the last bundle is on disk, and a clock set back adds nothing. | pass |
+| The platform back | Renewed on the next sync, and calls are decided by the policy again. | pass |
 
 Agents' MCP sessions don't survive a restart. An MCP client initializes again, as the protocol expects when its session is gone.
