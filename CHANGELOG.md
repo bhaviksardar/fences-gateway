@@ -4,6 +4,8 @@ Changes to `spec/` and `pkg/` are listed here, because other repos pin them: `fe
 
 ## Unreleased
 
+- `spec/PROTOCOL-GATEWAY.md`, `pkg/bundle`, `internal/engine` **(edge)**: leases. `Bundle.LeaseS` and `Bundle.OnLeaseExpired`; `bundle.Lease` counts time since the last bundle accepted (monotonic while running, persisted, never moved back by the wall clock) and `Store.Lease` wires it in; `Store.Apply` accepts a renewal (the same version, a later `issued_at`). The engine applies `ask` or `deny` once a lease runs out, reports `health.lease` and `safe_mode`, and `supports` lists `leases`. An edge sets `Store.Lease` to enforce its device's lease; left nil, nothing expires.
+
 - `spec/PROTOCOL-GATEWAY.md`, `spec/PROTOCOL.md`, `pkg/queue` **(edge)**: store and forward. A full queue drops routine allows first (no approval, learning or fail-mode involved) and keeps denials, quarantines and approvals. It's capped by bytes as well as count (`Queue.SetMaxBytes`, config `max_queued_bytes`, default 256 MB). Drops are kept as gaps (`Queue.Gaps`, `Queue.GapsSent`, `Queue.HasGaps`; an older queue file gains the columns, its events counted as not routine) and sent with decision events as `gaps`, so the platform can show what was lost and when. The SDK protocol adds `decision_id`, `at` and `span_id`, and the platform marks events more than 5 minutes late and doesn't page on them.
 
 - `spec/PROTOCOL.md`: handoffs between agents. A run names the run that handed it work in `context` (`fences.parent_run_id`, `fences.trace_id`), carried between agents by `traceparent` and `X-Fences-Parent-Run`. Said by the agent, never proof; nothing is decided from it.

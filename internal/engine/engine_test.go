@@ -311,3 +311,60 @@ func TestTraceIsRecordedNotDecided(t *testing.T) {
 		t.Errorf("no traceparent, no trace id: %q", c.ev.TraceID)
 	}
 }
+
+// A lease run out (no fresh rules for longer than it): deny denies everything, as degraded; ask turns an allow into an
+// approval, which with the platform out of reach is denied; health says safe mode until a renewal.
+func TestLeaseExpired(t *testing.T) {
+	platform := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	url := platform.URL
+	platform.Close()
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	wall := 1_800_000_000.0
+	mono := time.Duration(0)
+	lease := &bundle.Lease{Path: filepath.Join(t.TempDir(), "lease.json"), Wall: func() float64 { return wall }, Mono: func() time.Duration { return mono }}
+	store := &bundle.Store{Path: filepath.Join(t.TempDir(), "b.json"), Keys: map[string]ed25519.PublicKey{"k1": pub}, GatewayID: "gw_1", Lease: lease}
+	put := func(version int, issued float64, on string) {
+		payload := fmt.Sprintf(`{"version": %d, "gateway_id": "gw_1", "issued_at": %v, "lease_s": 3600, "on_lease_expired": %q, "approval_timeout_s": 60,
+			"policy": {"default": "allow", "rules": [{"id": "no-deletes", "on": "mcp", "effect": "deny", "where": [{"field": "tool", "op": "is", "value": "delete"}]}]}, "agents": {}}`, version, issued, on)
+		env, _ := json.Marshal(bundle.Envelope{KeyID: "k1", Payload: base64.StdEncoding.EncodeToString([]byte(payload)),
+			Signature: base64.StdEncoding.EncodeToString(ed25519.Sign(priv, []byte(payload)))})
+		if err := store.Apply(env); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put(1, wall, "deny")
+	q, _ := queue.Open(filepath.Join(t.TempDir(), "q.db"), 0)
+	defer q.Close()
+	_, gwKey, _ := ed25519.GenerateKey(nil)
+	e := &Engine{Store: store, Queue: q, Approvals: &approvals.Manager{Client: &sync.Client{BaseURL: url, Kind: "gateway",
+		ID: &sync.Identity{GatewayID: "gw_1", PrivateKey: gwKey}}}}
+	call := func(tool string) *Call {
+		return e.Decide(context.Background(), policy.Request{"agent": "a", "on": "mcp", "at": wall, "server": "crm", "tool": tool})
+	}
+	if c := call("read"); !c.Allowed() || c.ev.Degraded {
+		t.Fatalf("within the lease: %+v", c.Decision)
+	}
+	mono += 3601 * time.Second
+	if c := call("read"); c.Allowed() || !c.ev.Degraded || !strings.Contains(c.Decision.Reason, "lease") {
+		t.Fatalf("deny, past the lease: %+v", c.Decision)
+	}
+	if c := call("delete"); c.Allowed() || c.Decision.Rule != "no-deletes" {
+		t.Fatalf("a denial stays the policy's: %+v", c.Decision)
+	}
+	if h := e.Health(); h["safe_mode"] != "lease_expired" || !h["lease"].(*bundle.LeaseState).Expired {
+		t.Fatalf("health: %v", h)
+	}
+	put(2, wall+4000, "ask") // a fresh bundle, then its lease runs out too, with ask
+	if h := e.Health(); h["safe_mode"] != nil {
+		t.Fatalf("fresh: %v", h)
+	}
+	mono += 3601 * time.Second
+	if c := call("read"); c.Allowed() || !c.ev.Degraded {
+		t.Fatalf("ask with no platform to ask: %+v", c.Decision)
+	}
+	put(3, wall+8000, "keep")
+	mono += 3601 * time.Second
+	if c := call("read"); !c.Allowed() || c.ev.Degraded || e.Health()["safe_mode"] != nil {
+		t.Fatalf("keep decides as usual: %+v", c.Decision)
+	}
+}

@@ -52,6 +52,7 @@ type Engine struct {
 	later        map[string]*later          // agent + request_hash → an approval asked for a request that couldn't wait
 	unauthSec    int64
 	unauthN      int
+	inSafeMode   bool
 
 	stats stats
 }
@@ -185,6 +186,9 @@ func (e *Engine) Decide(ctx context.Context, req policy.Request) *Call {
 	b := e.Store.Current()
 
 	d, degraded := e.decide(ctx, b, agent, req, false)
+	if lease := e.Store.Lease.State(b); lease.Enforced() { // safe mode: no fresh rules for longer than the lease
+		d, degraded = e.leaseExpired(lease, d), true
+	}
 
 	var approvalID string
 	waited := time.Duration(0)
@@ -209,6 +213,35 @@ func (e *Engine) Decide(ctx context.Context, req policy.Request) *Call {
 	c.ev.LatencyMS = float64(took.Microseconds()) / 1000
 	e.stats.decided(took)
 	return c
+}
+
+// leaseExpired is what a run-out lease makes of a decision: ask turns an allow into an approval (which, with the
+// platform out of reach, is each rule's on_unavailable), deny denies. A denial stays a denial.
+func (e *Engine) leaseExpired(l *bundle.LeaseState, d policy.Decision) policy.Decision {
+	e.safeMode(true)
+	if d.Decision != policy.Allow && d.Decision != policy.RequireApproval {
+		return d
+	}
+	if l.OnExpired == bundle.LeaseAsk {
+		if d.Decision == policy.Allow {
+			d.Decision, d.Reason = policy.RequireApproval, "no fresh rules from Fences for longer than the lease: asking first"
+		}
+		return d
+	}
+	return policy.Decision{Decision: policy.Deny, Rule: d.Rule, Reason: "no fresh rules from Fences for longer than the lease: denied until it reconnects"}
+}
+
+// safeMode logs entering and leaving it, once each.
+func (e *Engine) safeMode(on bool) {
+	e.mu.Lock()
+	was := e.inSafeMode
+	e.inSafeMode = on
+	e.mu.Unlock()
+	if on && !was {
+		e.log().Error("fences: the bundle's lease has run out: safe mode until a fresh bundle arrives")
+	} else if !on && was {
+		e.log().Info("fences: a fresh bundle arrived: out of safe mode")
+	}
 }
 
 // decide decides with the limits counted here, or in the shared store with one (spec/PROTOCOL-GATEWAY.md, Replicas).
@@ -707,7 +740,7 @@ func noRepeats(dec *json.Decoder) error {
 // Health is the health object for sync (spec/PROTOCOL-GATEWAY.md, Sync).
 // Supports names what this gateway understands beyond the first protocol, for health: the platform sends a bundle
 // field only to gateways that list it, since an older one refuses a policy with a field it doesn't know.
-var Supports = []string{"catalogs", "learning"}
+var Supports = []string{"catalogs", "learning", "leases"}
 
 func (e *Engine) Health() map[string]any {
 	perS, p99, upstreamErrors, uptime := e.stats.read()
@@ -715,6 +748,14 @@ func (e *Engine) Health() map[string]any {
 		"version": e.Version, "uptime_s": math.Round(uptime.Seconds()), "queue_depth": e.Queue.Depth(),
 		"dropped_events": e.Queue.Dropped(), "decisions_per_s": perS, "p99_added_ms": p99, "upstream_errors": upstreamErrors,
 		"supports": Supports,
+	}
+	if lease := e.Store.LeaseState(); lease != nil {
+		h["lease"] = lease
+		if lease.Enforced() {
+			h["safe_mode"] = "lease_expired"
+		} else {
+			e.safeMode(false)
+		}
 	}
 	if e.Shared != nil {
 		e.mu.Lock()

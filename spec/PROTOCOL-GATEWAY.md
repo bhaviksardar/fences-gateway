@@ -124,12 +124,13 @@ The gateway verifies the exact bytes it received, then parses them. It never re-
 | `upstreams` | The upstream MCP servers (names from the gateway's config) the agent may reach. Upstream credentials stay in the gateway's config and are never in a bundle. |
 | `policy` | A policy, per [rules/README.md](rules/README.md). |
 | `approval_timeout_s` | How long a call waits for an approval before it's denied. |
+| `lease_s`, `on_lease_expired` | Optional. How long the bundle may be used without a fresh one, and what happens after: `keep` (go on deciding with it, as with no lease), `ask` (every call it would allow needs an approval) or `deny` (every call is denied). See Leases. |
 
 **Accepting a bundle.** The gateway accepts a bundle only if all of these hold:
 - `key_id` is a signing key it trusts
 - the signature verifies
 - `gateway_id` is its own
-- `version` is greater than the version it has
+- `version` is greater than the version it has, or the same `version` with a later `issued_at` (a **renewal**: the platform re-signs the bundle it has, to renew its lease)
 - the policy is valid per the [rules spec](rules/README.md) and [schema](rules/schema.json)
 
 Otherwise it keeps the bundle it has and reports why in `health.bundle_error`. An older version is always refused, so a replayed bundle can't roll the policy back.
@@ -272,13 +273,25 @@ The gateway keeps deciding from its last good bundle when the platform is unreac
 | `require_approval` and the platform answers the request with a 4xx, `429` included | Denies: the platform is there and refused it, so `on_unavailable` doesn't apply. Otherwise an agent could flood approval requests until it's rate-limited, then go ahead unapproved |
 | Replicas share limits (see Replicas) and the shared store is unreachable | Counts locally and keeps deciding. The event carries `degraded: true` |
 | Quarantine | Unaffected: it's in the bundle, or in a command already applied |
+| The bundle's lease has run out (see Leases) | Its `on_lease_expired`: `keep` decides as usual; `ask` turns every `allow` into `require_approval` (and so, with the platform out of reach, into each rule's `on_unavailable`); `deny` denies every request |
 
 A decision made by the fail mode, not the policy, is reported with `degraded: true`.
+
+### Leases
+
+A disconnected gateway would otherwise enforce an old policy forever, and never hear of a quarantine issued meanwhile. A bundle with `lease_s` may be used for that long; after that, `on_lease_expired` applies until a fresh bundle arrives.
+
+- **Measured from the last bundle accepted** (a new version, or a renewal), not by the wall clock alone: a device's clock can be wrong, or set back. The gateway counts elapsed time on its monotonic clock while it runs, and keeps the count on disk. After a restart it adds the wall-clock time it was down, but never less than zero, so setting the clock back gains nothing. With no count on disk, it starts from the bundle's `issued_at`.
+- **Renewal.** A gateway that supports leases says so (`health.supports` lists `leases`) and reports `health.lease`: `{"lease_s", "on_expired", "issued_at", "remaining_s", "expired"}`. The platform re-signs the bundle (same `version`, a new `issued_at`) when half the lease has passed, and whenever `expired` is true.
+- **Safe mode.** While expired with `ask` or `deny`, health says `"safe_mode": "lease_expired"`, and the gateway logs entering and leaving it. Only a fresh bundle ends it: a sync that succeeds without one doesn't.
+- An unknown `on_lease_expired` counts as `deny`. `lease_s` of 0 or absent means no lease.
+- **On the platform:** an owner sets each gateway's lease. Gateways have `keep` unless set; a device enrolled with `kind: "device"` starts with `deny` after 24 hours. The dashboard warns as a lease runs down, and opens an incident when a gateway with `ask` or `deny` has had no fresh bundle for longer than its lease.
 
 ---
 
 ## Changes to this file
 
+- **Unreleased:** leases: a bundle's `lease_s` and `on_lease_expired` (`keep`, `ask`, `deny`), measured from the last bundle accepted on a clock that can't be set back, renewed by a re-signed bundle of the same version, reported as `health.lease` and `safe_mode`. Older gateways ignore the fields.
 - **Unreleased:** store and forward: a full queue drops routine events first and keeps denials and approvals, caps by bytes as well as count (`queue_max_bytes`), and reports what it dropped as `gaps`. Events that arrive more than 5 minutes late are marked late and don't page.
 - **Unreleased:** decision events may carry `trace_id`, from the request's `traceparent`.
 - **Unreleased:** decision events may carry `would_have` (learning mode).

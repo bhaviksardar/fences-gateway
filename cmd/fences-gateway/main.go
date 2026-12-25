@@ -183,7 +183,8 @@ func run(ctx context.Context, path string, ready chan<- string) error {
 			keys[k] = key
 		}
 	}
-	store := &bundle.Store{Path: filepath.Join(cfg.DataDir, "bundle.json"), Keys: keys, GatewayID: id.GatewayID}
+	store := &bundle.Store{Path: filepath.Join(cfg.DataDir, "bundle.json"), Keys: keys, GatewayID: id.GatewayID,
+		Lease: &bundle.Lease{Path: filepath.Join(cfg.DataDir, "lease.json")}}
 	if err := store.Load(); err != nil {
 		slog.Error("fences-gateway: no usable bundle on disk; denying every request until one arrives", "err", err)
 	}

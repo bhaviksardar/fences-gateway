@@ -31,6 +31,8 @@ type Bundle struct {
 	IssuedAt         float64          `json:"issued_at"`
 	Agents           map[string]Agent `json:"agents"`
 	ApprovalTimeoutS float64          `json:"approval_timeout_s"`
+	LeaseS           float64          `json:"lease_s,omitempty"`          // how long it may be used without a fresh one; 0: no lease
+	OnLeaseExpired   string           `json:"on_lease_expired,omitempty"` // keep, ask or deny (anything else: deny)
 	Policy           *policy.Policy   `json:"-"`
 }
 
@@ -89,6 +91,7 @@ type Store struct {
 	Path      string
 	Keys      map[string]ed25519.PublicKey
 	GatewayID string
+	Lease     *Lease // counts time since the last bundle accepted; nil: no lease ever runs out
 
 	mu      sync.Mutex // serializes Load and Apply
 	current atomic.Pointer[Bundle]
@@ -116,11 +119,17 @@ func (s *Store) Load() error {
 		return err
 	}
 	s.current.Store(b)
+	if s.Lease != nil {
+		s.Lease.Open(b.IssuedAt)
+	}
 	return nil
 }
 
+// LeaseState is the current bundle's lease now, or nil if it has none.
+func (s *Store) LeaseState() *LeaseState { return s.Lease.State(s.Current()) }
+
 // Apply accepts a bundle from the platform if it verifies and is newer than the current one, so a replayed bundle
-// can't roll the policy back. On a verification error the current bundle stays. A newer bundle takes effect even if
+// can't roll the policy back, or is a renewal of it (the same version, a later issued_at), which renews its lease. On a verification error the current bundle stays. A newer bundle takes effect even if
 // writing it to disk fails (it may carry a quarantine), and that error is returned for health.bundle_error.
 func (s *Store) Apply(raw []byte) error {
 	s.mu.Lock()
@@ -129,10 +138,13 @@ func (s *Store) Apply(raw []byte) error {
 	if err != nil {
 		return err
 	}
-	if cur := s.current.Load(); cur != nil && b.Version <= cur.Version {
+	if cur := s.current.Load(); cur != nil && (b.Version < cur.Version || (b.Version == cur.Version && b.IssuedAt <= cur.IssuedAt)) {
 		return fmt.Errorf("bundle: version %d is not newer than %d", b.Version, cur.Version)
 	}
 	s.current.Store(b)
+	if s.Lease != nil {
+		s.Lease.Renew()
+	}
 	if err := writeAtomic(s.Path, raw); err != nil {
 		return fmt.Errorf("bundle: applied, but not saved: %w", err)
 	}
