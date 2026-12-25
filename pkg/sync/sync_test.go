@@ -29,7 +29,8 @@ type platform struct {
 	clientKey   ed25519.PublicKey
 	syncs       []map[string]any
 	stored      map[int64]bool
-	status      int // forced reply status for /decisions and /sync, 0 for normal
+	gaps        []int64 // the gap ids received
+	status      int     // forced reply status for /decisions and /sync, 0 for normal
 	emptyReply  bool
 	syncFails   int // how many syncs to answer 503 first
 	commandAckd bool
@@ -99,8 +100,12 @@ func (p *platform) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		var req struct {
 			Events []struct{ Seq int64 } `json:"events"`
+			Gaps   []struct{ ID int64 }  `json:"gaps"`
 		}
 		json.Unmarshal(body, &req)
+		for _, g := range req.Gaps {
+			p.gaps = append(p.gaps, g.ID)
+		}
 		var top int64
 		for _, e := range req.Events {
 			p.stored[e.Seq] = true
@@ -268,6 +273,36 @@ func TestShip(t *testing.T) {
 	p.status, p.emptyReply = 0, true
 	if shipOnce(context.Background(), c, q, nil) == nil || q.Depth() != 1 {
 		t.Error("a reply without acked_seq must keep the events queued")
+	}
+}
+
+// What a full queue dropped goes with the next batch, or alone, until a batch carrying it is answered.
+func TestShipGaps(t *testing.T) {
+	p, c, _ := setup(t)
+	q, _ := queue.Open(filepath.Join(t.TempDir(), "q.db"), 2)
+	defer q.Close()
+	for i := 0; i < 4; i++ {
+		q.Push(map[string]any{"decision": "allow", "at": float64(100 + i)})
+	}
+	p.status = 500
+	if shipOnce(context.Background(), c, q, nil) == nil || !q.HasGaps() {
+		t.Fatal("a 500 keeps the gap")
+	}
+	p.status = 0
+	if err := shipOnce(context.Background(), c, q, nil); err != nil || q.HasGaps() || len(p.gaps) != 1 {
+		t.Fatalf("sent again, then gone: %v, gaps %v", err, p.gaps)
+	}
+	// Drops with nothing else queued: sent alone
+	q.Push(map[string]any{"decision": "allow"})
+	q.Push(map[string]any{"decision": "allow"})
+	q.Push(map[string]any{"decision": "allow"})
+	q.Batch(10, 1<<20)
+	q.Ack(1 << 40)
+	if q.Depth() != 0 || !q.HasGaps() {
+		t.Fatalf("depth %d", q.Depth())
+	}
+	if err := shipOnce(context.Background(), c, q, nil); err != nil || q.HasGaps() || len(p.gaps) != 2 {
+		t.Fatalf("a batch of only gaps: %v, %v", err, p.gaps)
 	}
 }
 

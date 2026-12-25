@@ -17,6 +17,7 @@ What the `agentfences` SDKs (Python in `sdk/`, TypeScript in `sdk-js/`) send to 
 | SDK-only, no protocol involved: budget prechecks before model calls | 0.4.0 | 0.8.0 (with `instrument(client)`) |
 | SDK-only, no protocol involved: recording and guarding MCP tool calls (`mcp.wrap`) | 0.7.0 | 0.7.0 |
 | A 401 / 403 after run start ends the run (`fences_unreachable`) instead of raising; only numbers in replies are adopted | 0.8.0 | 0.8.0 |
+| `decision_id`, `at` and `span_id`; a disk spool for decisions and spans (`init(spool=...)`) | 0.11.0 | not yet |
 
 The server (`fences-platform`) implements everything in this file. It decides which SDKs get live control from `X-Fences-SDK` (see "Which SDKs get live control").
 
@@ -122,9 +123,12 @@ The SDK adopts every total and limit in the response; the server is authoritativ
 ### `POST /api/runs/{run_id}/decisions`
 
 ```json
-{"iteration": 3, "reasoning": "Search returned nothing; retrying with a narrower query", "action": "retry_search"}
+{"iteration": 3, "reasoning": "Search returned nothing; retrying with a narrower query", "action": "retry_search",
+ "decision_id": "6f1c0e3b9a2d4c5e8f7a1b2c3d4e5f60", "at": 1791161640.12}
 ```
 `reasoning` 1–2000 chars, `action` optional, up to 200. Sent in the background, in order. Response body is ignored.
+
+`decision_id` (optional, 32 lowercase hex, unique within the run): a server that supports it stores a repeated `(run_id, decision_id)` once. `at` (optional, Unix seconds): when the agent decided; the server uses it, within 5 minutes ahead of its own clock, and otherwise its time of arrival.
 
 ### `POST /api/runs/{run_id}/spans`
 
@@ -145,7 +149,9 @@ Tool calls, model calls and approvals, as spans shaped like OpenTelemetry's and 
 ]}
 ```
 
-Every span has `name`, `start_ts` and `end_ts` (Unix seconds), `status` (`ok` or `error`) and `attributes`. Attributes with no value are left out.
+Every span has `name`, `start_ts` and `end_ts` (Unix seconds), `status` (`ok` or `error`) and `attributes`. Attributes with no value are left out. A span may carry `span_id` (16 lowercase hex, unique within the run): a server that supports it stores a repeated `(run_id, span_id)` once.
+
+**Late.** A span or decision the server receives more than 5 minutes after it happened (`start_ts`, or `at`) is stored at that time, with `fences.late: true` on a span. It counts towards incidents and rules, but doesn't page anyone or fire automations: a late incident says so on its timeline.
 
 | Span `name` | `gen_ai.operation.name` | Attributes |
 |---|---|---|
@@ -376,12 +382,14 @@ New breach types need a message and system prompt in the SDK (`_make_breach_resu
 - Start, checkpoint and end are sent inline (in a worker thread for async agents) and wait for the answer.
 - Guard checks and settles are sent inline too. Nothing is retried, so a check is never applied twice; `guard_id` makes a repeat harmless anyway.
 - Decisions and spans go from one background thread, in order. **At most once:** nothing is retried, so a network error loses them. `flush()` (also run at exit) waits for the queue to drain.
+- **With a spool** (`init(spool="path")`, Python 0.11.0): decisions and spans are written to a file first, after `redact` and the argument filter, so nothing is on disk that wouldn't be sent. They're removed once the server answers, and sent again after a network error, a `429` or `5xx`, or a restart: **at least once**, and stored once by `decision_id` and `span_id`. The file is the owner's only (`0600`) and capped by size (default 64 MB): past it, the oldest go first. A `4xx` other than `429` drops the item, as without a spool.
 - Everything except numbers and run IDs passes through the SDK's optional `redact` hook first, which can change or drop it. Don't assume a field is present.
 
 ---
 
 ## Changes to this file
 
+- **Unreleased:** store and forward: decisions may carry `decision_id` and `at`, and spans `span_id`, so a resend is stored once; the Python SDK's opt-in disk spool (`init(spool=...)`) sends them at least once. A span or decision more than 5 minutes late is stored at its time, marked late, and doesn't page.
 - **Unreleased:** handoffs: the reserved context keys `fences.parent_run_id` and `fences.trace_id`, and the `traceparent` and `X-Fences-Parent-Run` headers between agents (see `POST /api/runs/start`).
 - **0.9.2 (unreleased):** how the SDKs read replies, with no change to the wire format. A malformed command (an unknown shape, a non-string `run_id`) is skipped, and the commands after it still apply. A breach is kept only if `breach_type` is a string, and only `ok: true` clears one. Limits must be finite numbers. An approval is granted only by `granted: true`, and `amount_usd` raises the budget only if it's a finite number above 0. A guarded tool interrupted by a stop, a halt or an abort settles with `outcome: "unknown"` and its full `cost_usd`, as a timeout already did. An approval request shows every argument: a long value is cut, never a later argument; control and format characters are escaped; the text is at most 2,000 characters. SDK-only, alongside: a checkpoint releases only the hold of the model call it records, sub-agents run through `Agent.as_tool` count against the run's budget, a halted run can't make model calls, and the LangChain handler raises a run-start refusal.
 - **0.9.1 (released 2026-10-18):** the SDKs refuse a plain-HTTP endpoint that isn't on the same machine (`localhost`, `127.0.0.1`, `::1`) unless `allow_http=True` / `allowHttp: true`, and any endpoint with a username or a backslash; they don't follow redirects (a 3xx reads as no answer, so the API key never goes to another host); and they ignore a null `budget_usd` in a reply for a run whose code set a budget (a number still applies, so a raise from the dashboard works as before). A guarded tool's approval request reads `tool({"arg": value, ...})`, as JSON, in both SDKs (Python sent `tool(arg='value', ...)`). Python needs `requests>=2.32.3`.

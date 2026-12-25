@@ -4,6 +4,8 @@ Changes to `spec/` and `pkg/` are listed here, because other repos pin them: `fe
 
 ## Unreleased
 
+- `spec/PROTOCOL-GATEWAY.md`, `spec/PROTOCOL.md`, `pkg/queue` **(edge)**: store and forward. A full queue drops routine allows first (no approval, learning or fail-mode involved) and keeps denials, quarantines and approvals. It's capped by bytes as well as count (`Queue.SetMaxBytes`, config `max_queued_bytes`, default 256 MB). Drops are kept as gaps (`Queue.Gaps`, `Queue.GapsSent`, `Queue.HasGaps`; an older queue file gains the columns, its events counted as not routine) and sent with decision events as `gaps`, so the platform can show what was lost and when. The SDK protocol adds `decision_id`, `at` and `span_id`, and the platform marks events more than 5 minutes late and doesn't page on them.
+
 - `spec/PROTOCOL.md`: handoffs between agents. A run names the run that handed it work in `context` (`fences.parent_run_id`, `fences.trace_id`), carried between agents by `traceparent` and `X-Fences-Parent-Run`. Said by the agent, never proof; nothing is decided from it.
 - `spec/PROTOCOL-GATEWAY.md`, `pkg/decisions`, `internal/engine`, `internal/mcp`, `internal/proxy` **(edge)**: a decision event carries the `trace_id` of the request's `traceparent`. The HTTP proxy already forwards the header; an MCP call's goes with the call to the upstream. It never decides anything.
 

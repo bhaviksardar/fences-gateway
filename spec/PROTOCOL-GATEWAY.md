@@ -170,7 +170,26 @@ One event for every request the gateway decides. Events go into a local SQLite q
 
 **Response:** `{"acked_seq": 1048, "not_served": 0}`, the highest `seq` up to which the platform has stored every event. The gateway deletes events up to it and sends the rest again. An `acked_seq` above the highest `seq` the gateway has sent is taken as that `seq`, so a wrong answer can't delete events that were never sent. Delivery is **at least once**, and the platform stores each `(gateway_id, seq)` once. `not_served` counts the batch's events for agents this gateway doesn't serve, which weren't stored.
 
-If the platform is unreachable for a long time, the queue keeps up to 100,000 events (configurable). Past that it drops the oldest and counts them in `health.dropped_events`. It never blocks requests because the queue is full.
+**When the queue is full.** If the platform is unreachable for a long time, the queue keeps up to 100,000 events and 256 MB of them (both configurable: `max_queued_events`, `max_queued_bytes`; a small device sets the second). Past either, it drops **routine** events first, oldest first: an `allow` with no `approval_id`, no `would_have` and not `degraded`. Everything else (denials, quarantines among them, approvals, rate limits, unknown credentials, learning-mode and fail-mode decisions) is dropped only once no routine event is left, oldest first. Drops are counted in `health.dropped_events`. It never blocks requests because the queue is full.
+
+**Gaps.** What was dropped is recorded as a gap, kept on disk with the queue, and sent with the next batch (a batch may be only gaps):
+
+```json
+{"events": [...],
+ "gaps": [{"id": 3, "dropped": 312, "routine": 300, "first_at": 1793606400.0, "last_at": 1793613600.0}]}
+```
+
+| Field | Meaning |
+|---|---|
+| `id` | Per gateway: increases, stored on disk, never reused. The platform stores each `(gateway_id, id)` once. |
+| `dropped`, `routine` | How many events were dropped, and how many of them were routine. |
+| `first_at`, `last_at` | The `at` of the earliest and latest event dropped: "312 events lost between 2:00 and 4:00". |
+
+- Drops go into the newest gap until a batch carries it; after that, a new gap starts.
+- A gap is deleted once a batch carrying it is answered `200`, and sent again otherwise. At most 50 gaps a batch.
+- `gaps` is optional. An older platform ignores it; the drops are still in `health.dropped_events`.
+
+**Late events.** An event the platform receives more than 5 minutes after its `at` is stored at its `at`, marked as arrived late (`fences.late`). It counts towards incidents and rules like any other, but doesn't page anyone or fire automations: a late incident says so on its timeline instead.
 
 **On the platform:** each event becomes a span on a synthetic run for that agent, one run per agent per hour. That way incidents, detectors and replay work as they do for SDK runs.
 
@@ -260,6 +279,7 @@ A decision made by the fail mode, not the policy, is reported with `degraded: tr
 
 ## Changes to this file
 
+- **Unreleased:** store and forward: a full queue drops routine events first and keeps denials and approvals, caps by bytes as well as count (`queue_max_bytes`), and reports what it dropped as `gaps`. Events that arrive more than 5 minutes late are marked late and don't page.
 - **Unreleased:** decision events may carry `trace_id`, from the request's `traceparent`.
 - **Unreleased:** decision events may carry `would_have` (learning mode).
 - **Unreleased:** sync may carry `catalogs`, each upstream's tool list, sent when it changes (see Sync).

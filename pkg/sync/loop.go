@@ -276,7 +276,7 @@ func Ship(ctx context.Context, c *Client, q *queue.Queue, log *slog.Logger) {
 			return
 		case <-time.After(wait):
 		}
-		if q.Depth() == 0 || (failures == 0 && q.Depth() < 100 && time.Since(last) < 2*time.Second) {
+		if (q.Depth() == 0 && !q.HasGaps()) || (failures == 0 && q.Depth() < 100 && time.Since(last) < 2*time.Second) {
 			continue
 		}
 		last = time.Now()
@@ -293,37 +293,62 @@ func Ship(ctx context.Context, c *Client, q *queue.Queue, log *slog.Logger) {
 	}
 }
 
-func shipOnce(ctx context.Context, c *Client, q *queue.Queue, log *slog.Logger) error {
-	events, err := q.Batch(500, 512<<10) // within the platform's request limit
-	if err != nil || len(events) == 0 {
+func shipOnce(ctx context.Context, c *Client, q *queue.Queue, log *slog.Logger) (err error) {
+	events, err := q.Batch(500, 500<<10) // within the platform's request limit, with room for the gaps
+	if err != nil {
+		return err
+	}
+	gaps, err := q.Gaps(queue.MaxGaps)
+	if err != nil || (len(events) == 0 && len(gaps) == 0) {
 		return err
 	}
 	var last struct {
 		Seq int64 `json:"seq"`
 	}
-	json.Unmarshal(events[len(events)-1], &last)
+	if len(events) > 0 {
+		json.Unmarshal(events[len(events)-1], &last)
+	}
+	body := map[string]any{"events": events}
+	if events == nil {
+		body["events"] = []json.RawMessage{}
+	}
+	if len(gaps) > 0 {
+		body["gaps"] = gaps
+		defer func() { // carried and answered: they're the platform's now (an older platform ignores them; its health has the count)
+			if err == nil {
+				err = q.GapsSent(gaps[len(gaps)-1].ID)
+			}
+		}()
+	}
 	var reply struct {
 		AckedSeq  *int64 `json:"acked_seq"`
 		NotServed int    `json:"not_served"`
 	}
-	err = c.post(ctx, "/api/gateways/decisions", map[string]any{"events": events}, &reply, true)
+	err = c.post(ctx, "/api/gateways/decisions", body, &reply, true)
 	if err == errRepeat { // the platform has the whole batch already
-		return q.Ack(last.Seq)
+		err = q.Ack(last.Seq)
+		return err
 	}
 	if errors.Is(err, ErrForbidden) || errors.Is(err, ErrRejected) {
 		// The platform will never take this batch: drop it (spec, Conventions), or it would hold up every event behind it
 		log.Error("fences: the platform refused a batch of decision events; dropped", "err", err,
 			"events", len(events), "up_to_seq", last.Seq)
-		return q.Ack(last.Seq)
+		err = q.Ack(last.Seq)
+		return err
 	}
 	if err != nil {
 		return err
 	}
 	if reply.AckedSeq == nil { // without it, nothing is known to be stored
-		return errors.New("sync: the decisions reply has no acked_seq")
+		err = errors.New("sync: the decisions reply has no acked_seq")
+		return err
 	}
 	if reply.NotServed > 0 {
 		log.Warn("fences: decision events for agents this gateway doesn't serve weren't stored", "events", reply.NotServed)
 	}
-	return q.Ack(*reply.AckedSeq)
+	if len(events) == 0 {
+		return nil
+	}
+	err = q.Ack(*reply.AckedSeq)
+	return err
 }

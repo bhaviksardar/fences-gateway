@@ -52,6 +52,7 @@ type Config struct {
 	ReportArgumentValues bool                    `json:"report_argument_values"`
 	PinnedSigningKeys    map[string]string       `json:"pinned_signing_keys"` // key_id → base64; overrides enrollment's
 	MaxQueuedEvents      int                     `json:"max_queued_events"`
+	MaxQueuedBytes       int64                   `json:"max_queued_bytes"` // a small device's disk: 256 MB if unset
 	SharedLimits         *struct {
 		URL    string `json:"url"`    // redis://[user:password@]host:port[/db] or rediss://; ${NAME} is expanded
 		Prefix string `json:"prefix"` // default fences:limits:
@@ -190,6 +191,7 @@ func run(ctx context.Context, path string, ready chan<- string) error {
 	if err != nil {
 		return err
 	}
+	q.SetMaxBytes(cfg.MaxQueuedBytes)
 	defer q.Close()
 
 	eng := &engine.Engine{Store: store, Queue: q, Approvals: &approvals.Manager{Client: client},
