@@ -25,6 +25,7 @@ import (
 	"github.com/bhaviksardar/fences-gateway/internal/shared"
 	"github.com/bhaviksardar/fences-gateway/pkg/bundle"
 	"github.com/bhaviksardar/fences-gateway/pkg/decisions"
+	"github.com/bhaviksardar/fences-gateway/pkg/notice"
 	"github.com/bhaviksardar/fences-gateway/pkg/policy"
 	"github.com/bhaviksardar/fences-gateway/pkg/queue"
 	"github.com/bhaviksardar/fences-gateway/pkg/sync"
@@ -39,6 +40,7 @@ type Engine struct {
 	Shared       *shared.Store // limits counted with the group's other replicas; nil: here only
 	Version      string
 	Log          *slog.Logger
+	Notices      *notice.Relay // passes quarantine notices to peers; nil: no peers
 
 	mu           gosync.Mutex
 	counts       map[string]*count       // limit counts: rule signature + limit key → what it let through, for limits
@@ -48,6 +50,7 @@ type Engine struct {
 	sharedErr    string
 	sharedLogged time.Time
 	quarantined  map[string]int64           // agent → the bundle version that takes over from the quarantine command
+	noticed      map[string]*notice.Notice  // agent → a quarantine notice, held until a bundle issued after it, or its expiry
 	held         map[string]map[*int]func() // agent → cancels for calls waiting on an approval
 	later        map[string]*later          // agent + request_hash → an approval asked for a request that couldn't wait
 	unauthSec    int64
@@ -252,7 +255,7 @@ func (e *Engine) decide(ctx context.Context, b *bundle.Bundle, agent string, req
 		defer e.mu.Unlock()
 		return e.decideLocked(b, agent, req, approved)
 	}
-	if v, ok := e.quarantined[agent]; ok && b.Version < v {
+	if e.heldBack(agent, b) {
 		e.mu.Unlock()
 		return policy.Decision{Decision: policy.Deny, Reason: agent + " is quarantined"}, false
 	}
@@ -316,7 +319,7 @@ func (e *Engine) decideLocked(b *bundle.Bundle, agent string, req policy.Request
 	if b == nil {
 		return policy.Decision{Decision: policy.Deny, Reason: "no policy bundle yet"}, true
 	}
-	if v, ok := e.quarantined[agent]; ok && b.Version < v {
+	if e.heldBack(agent, b) {
 		return policy.Decision{Decision: policy.Deny, Reason: agent + " is quarantined"}, false
 	}
 	d := b.Policy.DecideCounts(req, e.count(b), approved)
@@ -615,6 +618,31 @@ func (e *Engine) Quarantine(agent string, bundleVersion int64) {
 	}
 }
 
+// heldBack: quarantined by a command until its bundle version arrives, or by a notice until a bundle issued after it
+// (bundle versions are each gateway's own; issued_at is the platform's clock, which signed both). Called with mu held.
+func (e *Engine) heldBack(agent string, b *bundle.Bundle) bool {
+	if v, ok := e.quarantined[agent]; ok && (b == nil || b.Version < v) {
+		return true
+	}
+	n := e.noticed[agent]
+	return n != nil && n.ExpiresAt > float64(time.Now().UnixNano())/1e9 && (b == nil || b.IssuedAt <= n.IssuedAt)
+}
+
+// Notice applies a quarantine notice (pkg/notice): as a quarantine command, until a bundle issued after it decides.
+func (e *Engine) Notice(n *notice.Notice) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.noticed == nil {
+		e.noticed = map[string]*notice.Notice{}
+	}
+	if cur := e.noticed[n.Agent]; cur == nil || n.IssuedAt > cur.IssuedAt {
+		e.noticed[n.Agent] = n
+	}
+	for _, cancel := range e.held[n.Agent] {
+		cancel()
+	}
+}
+
 // EndWaits ends every call waiting on an approval: each is denied ("approval wait ended"). For shutdown, so a restart
 // doesn't wait on a person; the agent can ask again once the gateway is back.
 func (e *Engine) EndWaits() {
@@ -631,9 +659,9 @@ func (e *Engine) EndWaits() {
 func (e *Engine) Quarantined(agent string) bool {
 	b := e.Store.Current()
 	e.mu.Lock()
-	v, ok := e.quarantined[agent]
+	held := e.heldBack(agent, b)
 	e.mu.Unlock()
-	return ok && (b == nil || b.Version < v) || b != nil && slices.Contains(b.Policy.Quarantined, agent)
+	return held || b != nil && slices.Contains(b.Policy.Quarantined, agent)
 }
 
 // Apply carries out a command from the platform (sync.Syncer.Apply).
@@ -641,8 +669,9 @@ func (e *Engine) Apply(cmd sync.Command) {
 	switch cmd.Type {
 	case "quarantine":
 		var q struct {
-			Agent         string `json:"agent"`
-			BundleVersion int64  `json:"bundle_version"`
+			Agent         string          `json:"agent"`
+			BundleVersion int64           `json:"bundle_version"`
+			Notice        json.RawMessage `json:"notice"`
 		}
 		if json.Unmarshal(cmd.Raw, &q) != nil || q.Agent == "" {
 			return
@@ -655,6 +684,11 @@ func (e *Engine) Apply(cmd sync.Command) {
 			}
 		}
 		e.Quarantine(q.Agent, q.BundleVersion)
+		if len(q.Notice) > 0 && e.Notices != nil { // signed: passed to this gateway's peers, which can't trust a command
+			if _, _, err := e.Notices.Receive(q.Notice); err != nil {
+				e.log().Warn("fences: the quarantine's notice didn't verify; peers won't hear of it from here", "err", err)
+			}
+		}
 	case "approval":
 		e.Approvals.Answer(cmd)
 	}
@@ -740,7 +774,7 @@ func noRepeats(dec *json.Decoder) error {
 // Health is the health object for sync (spec/PROTOCOL-GATEWAY.md, Sync).
 // Supports names what this gateway understands beyond the first protocol, for health: the platform sends a bundle
 // field only to gateways that list it, since an older one refuses a policy with a field it doesn't know.
-var Supports = []string{"catalogs", "learning", "leases"}
+var Supports = []string{"catalogs", "learning", "leases", "notices"}
 
 func (e *Engine) Health() map[string]any {
 	perS, p99, upstreamErrors, uptime := e.stats.read()

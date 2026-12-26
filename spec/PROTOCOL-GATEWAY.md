@@ -124,6 +124,7 @@ The gateway verifies the exact bytes it received, then parses them. It never re-
 | `upstreams` | The upstream MCP servers (names from the gateway's config) the agent may reach. Upstream credentials stay in the gateway's config and are never in a bundle. |
 | `policy` | A policy, per [rules/README.md](rules/README.md). |
 | `approval_timeout_s` | How long a call waits for an approval before it's denied. |
+| `group` | Optional. The gateways that pass quarantine notices to each other: a replica group's id, or the gateway's own. See Quarantine notices. |
 | `lease_s`, `on_lease_expired` | Optional. How long the bundle may be used without a fresh one, and what happens after: `keep` (go on deciding with it, as with no lease), `ask` (every call it would allow needs an approval) or `deny` (every call is denied). See Leases. |
 
 **Accepting a bundle.** The gateway accepts a bundle only if all of these hold:
@@ -232,8 +233,10 @@ Commands arrive in sync responses and are applied in the order listed. Unknown t
 
 | Command | Effect in the gateway |
 |---|---|
-| `{"type": "quarantine", "id", "agent", "bundle_version", "by"?, "reason"?}` | Every request from `agent` is denied at once, and its open MCP sessions and held calls are closed. On Kubernetes, the gateway runs its containment action: it removes the agent's service account from its write role bindings and keeps read access. Write bindings are the RoleBindings and ClusterRoleBindings labeled `fences.dev/containment=write`. The service account moves from the binding's `subjects` into its `fences.dev/removed-subjects` annotation, and back when a bundle releases the agent. This holds until the gateway applies a bundle whose `version` is at least `bundle_version`. From then on, the bundle's `quarantined` list decides. |
+| `{"type": "quarantine", "id", "agent", "bundle_version", "by"?, "reason"?, "notice"?}` | Every request from `agent` is denied at once, and its open MCP sessions and held calls are closed. On Kubernetes, the gateway runs its containment action: it removes the agent's service account from its write role bindings and keeps read access. Write bindings are the RoleBindings and ClusterRoleBindings labeled `fences.dev/containment=write`. The service account moves from the binding's `subjects` into its `fences.dev/removed-subjects` annotation, and back when a bundle releases the agent. This holds until the gateway applies a bundle whose `version` is at least `bundle_version`. From then on, the bundle's `quarantined` list decides. |
 | `{"type": "approval", "id", "approval_id", "granted", "by", "note"?}` | Answers a pending approval (see Approvals). |
+
+A quarantine's `notice` is a signed quarantine notice for the gateway's peers (see Quarantine notices). A gateway with peers verifies it and passes it on; one without ignores it.
 
 **There's no release command.** A quarantine is released by a new bundle that no longer lists the agent. Bundles are signed and commands aren't, so the only thing a command can do is make the gateway stricter, apart from answering an approval the gateway itself asked for. Someone who can send commands but can't sign bundles can't open anything up.
 
@@ -245,6 +248,22 @@ Commands arrive in sync responses and are applied in the order listed. Unknown t
 - The receipt ack is sent as soon as the command is applied, and triggers an immediate sync.
 - A quarantine with a containment action gets a second ack when the action finishes. Its `containment` is `ok` or `failed` (with `detail`, ≤300 characters).
 - **On the platform:** no receipt within 30 seconds means the gateway didn't get the quarantine. Show it on the incident, fire the agent's containment webhooks, and page again.
+
+### Quarantine notices
+
+A quarantine that reached one gateway of a group reaches the others while the platform is unreachable. Commands aren't signed, so a gateway can't trust one another passes on; a **notice** is.
+
+```json
+{"key_id": "k1", "payload": "<base64 of {\"type\": \"quarantine_notice\", \"id\", \"agent\", \"group\", \"issued_at\", \"expires_at\"}>", "signature": "<base64 Ed25519>"}
+```
+
+- **Signed with the bundle key**, as a bundle is, and checked the same way: a trusted `key_id`, the signature over the exact payload bytes, then parsed.
+- **It can only make a gateway stricter.** The agent is quarantined until the gateway applies a bundle *issued after* the notice (`issued_at`, the platform's clock: bundle versions are each gateway's own), or until `expires_at`. There's no signed release: a release still needs a new bundle.
+- **Accepted** only if it verifies, is a `quarantine_notice` for the gateway's own `group` (from its bundle; with no bundle, none), and hasn't expired. A repeat (the same `id`) is ignored.
+- **Passed on once.** A gateway that accepts a notice, from the platform or a peer, keeps it on disk and sends it to every peer in its configured list until that peer has taken it (`200`) or refused it (`422`), or it expires. A peer cut off now gets it when the network rejoins. Notices are re-checked after a restart.
+- **Between peers: mutual TLS**, `POST /peer/notices` with the envelope as the body, on a listener of its own. Both sides present a certificate signed by the group's CA and trust only that CA. Peers come from a configured list (`peers.urls`); there's no discovery.
+- Quarantining at a node, with no platform, would need a local operator key. Not yet.
+- **On the platform:** every quarantine command carries a notice, `expires_at` 30 days on. A gateway that supports notices lists `notices` in `health.supports`.
 
 ---
 
@@ -291,6 +310,7 @@ A disconnected gateway would otherwise enforce an old policy forever, and never 
 
 ## Changes to this file
 
+- **Unreleased:** quarantine notices: a quarantine command's signed `notice`, passed between a group's gateways over mutual TLS, so a quarantine reaches peers while the platform is unreachable; the bundle's `group`.
 - **Unreleased:** leases: a bundle's `lease_s` and `on_lease_expired` (`keep`, `ask`, `deny`), measured from the last bundle accepted on a clock that can't be set back, renewed by a re-signed bundle of the same version, reported as `health.lease` and `safe_mode`. Older gateways ignore the fields.
 - **Unreleased:** store and forward: a full queue drops routine events first and keeps denials and approvals, caps by bytes as well as count (`queue_max_bytes`), and reports what it dropped as `gaps`. Events that arrive more than 5 minutes late are marked late and don't page.
 - **Unreleased:** decision events may carry `trace_id`, from the request's `traceparent`.

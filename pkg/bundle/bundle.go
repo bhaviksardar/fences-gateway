@@ -31,6 +31,7 @@ type Bundle struct {
 	IssuedAt         float64          `json:"issued_at"`
 	Agents           map[string]Agent `json:"agents"`
 	ApprovalTimeoutS float64          `json:"approval_timeout_s"`
+	Group            string           `json:"group,omitempty"`            // the gateways that pass quarantine notices to each other
 	LeaseS           float64          `json:"lease_s,omitempty"`          // how long it may be used without a fresh one; 0: no lease
 	OnLeaseExpired   string           `json:"on_lease_expired,omitempty"` // keep, ask or deny (anything else: deny)
 	Policy           *policy.Policy   `json:"-"`
@@ -55,18 +56,9 @@ type Credential struct {
 // verifies the exact payload bytes before parsing them, and rejects an invalid policy. It doesn't check the version:
 // Store does.
 func Verify(raw []byte, keys map[string]ed25519.PublicKey, gatewayID string) (*Bundle, error) {
-	var env Envelope
-	if err := json.Unmarshal(raw, &env); err != nil {
+	payload, err := VerifySigned(raw, keys)
+	if err != nil {
 		return nil, fmt.Errorf("bundle: %w", err)
-	}
-	key, ok := keys[env.KeyID]
-	if !ok || len(key) != ed25519.PublicKeySize { // ed25519.Verify panics on a key of the wrong size
-		return nil, fmt.Errorf("bundle: untrusted key_id %q", env.KeyID)
-	}
-	payload, err1 := base64.StdEncoding.DecodeString(env.Payload)
-	sig, err2 := base64.StdEncoding.DecodeString(env.Signature)
-	if err1 != nil || err2 != nil || !ed25519.Verify(key, payload, sig) {
-		return nil, errors.New("bundle: bad signature")
 	}
 	var b struct {
 		Bundle
@@ -78,11 +70,29 @@ func Verify(raw []byte, keys map[string]ed25519.PublicKey, gatewayID string) (*B
 	if b.GatewayID != gatewayID {
 		return nil, fmt.Errorf("bundle: for gateway %q, not this one", b.GatewayID)
 	}
-	var err error
 	if b.Bundle.Policy, err = policy.Parse(b.Policy); err != nil {
 		return nil, fmt.Errorf("bundle: %w", err)
 	}
 	return &b.Bundle, nil
+}
+
+// VerifySigned checks an Envelope's signature against the trusted keys and returns the exact payload bytes it covers,
+// to be parsed after: a bundle's, or a quarantine notice's (pkg/notice).
+func VerifySigned(raw []byte, keys map[string]ed25519.PublicKey) ([]byte, error) {
+	var env Envelope
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return nil, err
+	}
+	key, ok := keys[env.KeyID]
+	if !ok || len(key) != ed25519.PublicKeySize { // ed25519.Verify panics on a key of the wrong size
+		return nil, fmt.Errorf("untrusted key_id %q", env.KeyID)
+	}
+	payload, err1 := base64.StdEncoding.DecodeString(env.Payload)
+	sig, err2 := base64.StdEncoding.DecodeString(env.Signature)
+	if err1 != nil || err2 != nil || !ed25519.Verify(key, payload, sig) {
+		return nil, errors.New("bad signature")
+	}
+	return payload, nil
 }
 
 // Store holds the current bundle and keeps it on disk at Path as the last good bundle. Current is safe to call from

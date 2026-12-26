@@ -10,6 +10,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -34,6 +36,7 @@ import (
 	"github.com/bhaviksardar/fences-gateway/internal/proxy"
 	"github.com/bhaviksardar/fences-gateway/internal/shared"
 	"github.com/bhaviksardar/fences-gateway/pkg/bundle"
+	"github.com/bhaviksardar/fences-gateway/pkg/notice"
 	"github.com/bhaviksardar/fences-gateway/pkg/queue"
 	"github.com/bhaviksardar/fences-gateway/pkg/sync"
 )
@@ -61,6 +64,13 @@ type Config struct {
 		CertFile string `json:"cert_file"`
 		KeyFile  string `json:"key_file"`
 	} `json:"tls"` // serve https: the Kubernetes API server calls webhooks over TLS only
+	Peers *struct {
+		Listen   string   `json:"listen"`    // the mutual-TLS listener peers pass notices to, e.g. :8443
+		URLs     []string `json:"urls"`      // the peers' https://host:port, from a list: no discovery
+		CertFile string   `json:"cert_file"` // this node's certificate, for both sides
+		KeyFile  string   `json:"key_file"`
+		CAFile   string   `json:"ca_file"` // the CA the group's certificates are signed by: only its holders are peers
+	} `json:"peers"` // quarantine notices between the group's gateways (spec/PROTOCOL-GATEWAY.md, Quarantine notices)
 	Kubernetes *struct {
 		APIServer  string `json:"api_server"`  // default: the cluster the gateway runs in
 		TokenFile  string `json:"token_file"`  // default: the pod's service account token
@@ -124,6 +134,16 @@ func loadConfig(path string) (*Config, error) {
 	}
 	if c.TLS != nil && (c.TLS.CertFile == "" || c.TLS.KeyFile == "") {
 		return nil, fmt.Errorf("%s: tls needs cert_file and key_file", path)
+	}
+	if p := c.Peers; p != nil {
+		if p.Listen == "" || p.CertFile == "" || p.KeyFile == "" || p.CAFile == "" {
+			return nil, fmt.Errorf("%s: peers needs listen, cert_file, key_file and ca_file", path)
+		}
+		for _, u := range p.URLs {
+			if pu, err := url.Parse(u); err != nil || pu.Scheme != "https" || pu.Host == "" || pu.Path != "" {
+				return nil, fmt.Errorf("%s: peers.urls: %q must be https://host:port", path, u)
+			}
+		}
 	}
 	if c.SharedLimits != nil {
 		c.SharedLimits.URL = envRef.ReplaceAllStringFunc(c.SharedLimits.URL, func(ref string) string { return os.Getenv(ref[2 : len(ref)-1]) })
@@ -200,6 +220,25 @@ func run(ctx context.Context, path string, ready chan<- string) error {
 	if cfg.SharedLimits != nil {
 		eng.Shared, _ = shared.Open(cfg.SharedLimits.URL, cfg.SharedLimits.Prefix) // checked when the config was loaded
 	}
+	var peerSrv *http.Server
+	if p := cfg.Peers; p != nil {
+		tlsConf, err := peerTLS(p.CertFile, p.KeyFile, p.CAFile)
+		if err != nil {
+			return err
+		}
+		eng.Notices = &notice.Relay{Path: filepath.Join(cfg.DataDir, "notices.json"), Keys: keys, Apply: eng.Notice, Peers: p.URLs,
+			Group: func() string {
+				if b := store.Current(); b != nil {
+					return b.Group
+				}
+				return ""
+			},
+			Client: &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{TLSClientConfig: tlsConf}}}
+		eng.Notices.Load()
+		peerMux := http.NewServeMux()
+		peerMux.Handle("POST /peer/notices", eng.Notices.Handler())
+		peerSrv = &http.Server{Addr: p.Listen, Handler: peerMux, TLSConfig: tlsConf, ReadHeaderTimeout: 10 * time.Second}
+	}
 	syncer := &sync.Syncer{Client: client, Store: store, Health: eng.Health, Apply: eng.Apply, Urgent: eng.Approvals.Pending}
 	gw := &mcp.Gateway{Engine: eng, Upstreams: cfg.Upstreams}
 	syncer.Catalogs, syncer.CatalogsSent = gw.Catalogs, gw.CatalogsSent
@@ -254,6 +293,16 @@ func run(ctx context.Context, path string, ready chan<- string) error {
 	}
 	go syncer.Run(bg)
 	go sync.Ship(bg, client, q, nil)
+	if peerSrv != nil {
+		pln, err := net.Listen("tcp", peerSrv.Addr)
+		if err != nil {
+			return err
+		}
+		defer peerSrv.Close()
+		go peerSrv.ServeTLS(pln, "", "") // the certificate and the client CA are in its TLSConfig
+		go eng.Notices.Run(bg)
+		slog.Info("fences-gateway: passing quarantine notices to peers", "listen", pln.Addr().String(), "peers", len(cfg.Peers.URLs))
+	}
 
 	ln, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {
@@ -286,6 +335,25 @@ func run(ctx context.Context, path string, ready chan<- string) error {
 	shutdown, done := context.WithTimeout(context.Background(), 10*time.Second)
 	defer done()
 	return srv.Shutdown(shutdown)
+}
+
+// peerTLS is mutual TLS for the peer listener and the peer client alike: this node's certificate, and only the group's
+// CA trusted, both ways.
+func peerTLS(certFile, keyFile, caFile string) (*tls.Config, error) {
+	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+	if err != nil {
+		return nil, fmt.Errorf("peers: %w", err)
+	}
+	ca, err := os.ReadFile(caFile)
+	if err != nil {
+		return nil, fmt.Errorf("peers: %w", err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(ca) {
+		return nil, fmt.Errorf("peers: %s has no PEM certificate", caFile)
+	}
+	return &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}, RootCAs: pool, ClientCAs: pool,
+		ClientAuth: tls.RequireAndVerifyClientCert}, nil
 }
 
 func clip(s string, n int) string {

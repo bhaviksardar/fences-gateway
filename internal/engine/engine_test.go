@@ -20,6 +20,7 @@ import (
 	"github.com/bhaviksardar/fences-gateway/internal/approvals"
 	"github.com/bhaviksardar/fences-gateway/internal/shared"
 	"github.com/bhaviksardar/fences-gateway/pkg/bundle"
+	"github.com/bhaviksardar/fences-gateway/pkg/notice"
 	"github.com/bhaviksardar/fences-gateway/pkg/policy"
 	"github.com/bhaviksardar/fences-gateway/pkg/queue"
 	"github.com/bhaviksardar/fences-gateway/pkg/sync"
@@ -366,5 +367,38 @@ func TestLeaseExpired(t *testing.T) {
 	mono += 3601 * time.Second
 	if c := call("read"); !c.Allowed() || c.ev.Degraded || e.Health()["safe_mode"] != nil {
 		t.Fatalf("keep decides as usual: %+v", c.Decision)
+	}
+}
+
+// A quarantine notice from a peer: the agent is denied until a bundle issued after the notice decides (bundle
+// versions are each gateway's own; issued_at is the platform's clock). An older notice changes nothing.
+func TestNoticeQuarantines(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	store := &bundle.Store{Path: filepath.Join(t.TempDir(), "b.json"), Keys: map[string]ed25519.PublicKey{"k1": pub}, GatewayID: "gw_1"}
+	put := func(version int, issued float64) {
+		payload := fmt.Sprintf(`{"version": %d, "gateway_id": "gw_1", "issued_at": %v, "group": "grp", "policy": {"default": "allow", "rules": []}, "agents": {}}`, version, issued)
+		env, _ := json.Marshal(bundle.Envelope{KeyID: "k1", Payload: base64.StdEncoding.EncodeToString([]byte(payload)),
+			Signature: base64.StdEncoding.EncodeToString(ed25519.Sign(priv, []byte(payload)))})
+		if err := store.Apply(env); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put(1, 1000)
+	q, _ := queue.Open(filepath.Join(t.TempDir(), "q.db"), 0)
+	defer q.Close()
+	e := &Engine{Store: store, Queue: q}
+	call := func() *Call { return e.Decide(context.Background(), policy.Request{"agent": "bot", "on": "mcp", "server": "crm", "tool": "x"}) }
+	far := float64(time.Now().Unix() + 3600)
+	e.Notice(&notice.Notice{Agent: "bot", IssuedAt: 900, ExpiresAt: far})
+	if !call().Allowed() {
+		t.Fatal("a notice older than the bundle changes nothing")
+	}
+	e.Notice(&notice.Notice{Agent: "bot", IssuedAt: 1100, ExpiresAt: far})
+	if c := call(); c.Allowed() || !e.Quarantined("bot") {
+		t.Fatalf("quarantined by the notice: %+v", c.Decision)
+	}
+	put(2, 1200) // the platform's next word, which no longer lists it
+	if !call().Allowed() {
+		t.Fatal("a bundle issued after the notice decides")
 	}
 }
