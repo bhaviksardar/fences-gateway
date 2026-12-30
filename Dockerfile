@@ -13,5 +13,7 @@ RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags 
 FROM gcr.io/distroless/static-debian12:nonroot
 COPY --from=build /fences-gateway /fences-gateway
 EXPOSE 8080
+# No shell or curl in the image: the binary checks itself (set PORT=8080 where the host picks ports)
+HEALTHCHECK --interval=30s --timeout=5s --retries=3 CMD ["/fences-gateway", "-healthcheck", "127.0.0.1:8080"]
 ENTRYPOINT ["/fences-gateway"]
 CMD ["-config", "/etc/fences-gateway/config.json"]

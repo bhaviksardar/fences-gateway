@@ -1,0 +1,11 @@
+# One small gateway on Railway (DEPLOY.md): built from the Dockerfile, one replica, no autoscaling
+[build]
+builder = "DOCKERFILE"
+dockerfilePath = "Dockerfile"
+
+[deploy]
+numReplicas = 1
+healthcheckPath = "/healthz"
+healthcheckTimeout = 30
+restartPolicyType = "ON_FAILURE"
+restartPolicyMaxRetries = 5

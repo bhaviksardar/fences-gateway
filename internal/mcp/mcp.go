@@ -1,14 +1,20 @@
-// Package mcp is the MCP gateway: a remote MCP server per upstream, at /mcp/{upstream}, that agents connect to with a
-// Fences-issued token. tools/list hides what the agent may never call; tools/call is decided before it's forwarded.
+// Package mcp is the MCP gateway: a remote MCP server per upstream, at /mcp/{upstream}, and one for all of them at
+// /mcp (each tool named upstream__tool), that agents connect to with a Fences-issued token or by signing in.
+// tools/list hides what the agent may never call; tools/call is decided before it's forwarded, and only a tool the
+// upstream listed, by exactly the name it listed, is ever forwarded: another case, spacing or prefix gets nothing.
 package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"regexp"
+	"slices"
+	"strings"
 	gosync "sync"
 	"time"
 
@@ -39,10 +45,32 @@ var (
 	NewSessionsPerMinute = 60
 )
 
+// Sep joins an upstream's name to its tool's at /mcp: billing__refund_customer. Upstream names never contain it.
+const Sep = "__"
+
+// toolName is what MCP clients accept in a tool's name; one the gateway can't name that way isn't listed at /mcp.
+var toolName = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,128}$`)
+
+// ListTimeout is how long /mcp waits for each upstream's tools: one that's slower is left out of that list.
+var ListTimeout = 10 * time.Second
+
+// RequestsPerMinute is how many requests one agent may make a minute, across its sessions.
+var RequestsPerMinute = 600
+
 // Gateway serves the MCP surface.
 type Gateway struct {
 	Engine    *engine.Engine
 	Upstreams map[string]Upstream
+	// PublicURL is the gateway's address as agents reach it (https://…, no trailing slash), and AuthServer the
+	// platform that signs agents in: with both, /mcp's 401 points there (the MCP authorization spec, RFC 9728).
+	PublicURL, AuthServer string
+
+	listedMu gosync.Mutex
+	listed   map[string]map[string]bool // upstream → the names it last listed
+
+	reqMu  gosync.Mutex
+	reqs   map[string]int // agent → requests this minute
+	reqMin int64
 
 	mu       gosync.Mutex
 	sessions map[string]*sdk.ClientSession // upstream name → the gateway's own session to it
@@ -63,18 +91,36 @@ func (g *Gateway) newSession(agent string) bool {
 	return g.opened[agent] <= NewSessionsPerMinute
 }
 
-// Handler serves /mcp/{upstream} for every configured upstream.
+// Handler serves /mcp/{upstream} for every configured upstream, and /mcp for all of an agent's at once.
 func (g *Gateway) Handler() http.Handler {
 	mux := http.NewServeMux()
-	for name := range g.Upstreams {
+	serve := func(name, path string) {
 		srv := sdk.NewServer(&sdk.Implementation{Name: "fences-gateway/" + name, Version: g.Engine.Version},
 			&sdk.ServerOptions{Capabilities: &sdk.ServerCapabilities{Tools: &sdk.ToolCapabilities{}}})
 		srv.AddReceivingMiddleware(g.middleware(name))
 		h := sdk.NewStreamableHTTPHandler(func(*http.Request) *sdk.Server { return srv },
 			&sdk.StreamableHTTPOptions{SessionTimeout: SessionIdle}) // an agent's sessions mustn't pile up in memory
-		mux.Handle("/mcp/"+name, g.authenticate(name, h))
+		mux.Handle(path, g.authenticate(name, h))
 	}
+	for name := range g.Upstreams {
+		serve(name, "/mcp/"+name)
+	}
+	serve("", "/mcp") // "": every upstream the agent may reach
 	return mux
+}
+
+// Metadata is the gateway's protected resource metadata (RFC 9728), for /.well-known/oauth-protected-resource and
+// /.well-known/oauth-protected-resource/mcp: the resource is /mcp, and the platform signs agents in for it.
+func (g *Gateway) Metadata() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if g.PublicURL == "" || g.AuthServer == "" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{"resource": g.PublicURL + "/mcp", "authorization_servers": []string{g.AuthServer},
+			"scopes_supported": []string{"mcp"}, "bearer_methods_supported": []string{"header"}, "resource_name": "Fences gateway"})
+	})
 }
 
 // authenticate refuses a request whose token matches no agent, or an agent not assigned this upstream, before any
@@ -82,18 +128,37 @@ func (g *Gateway) Handler() http.Handler {
 func (g *Gateway) authenticate(upstream string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		agent, ok := g.agent(r.Header, upstream) // a quarantined agent gets through: each of its calls is denied and recorded
+		if ok && !g.request(agent) {
+			http.Error(w, "too many requests from this agent: slow down", http.StatusTooManyRequests)
+			return
+		}
 		if ok && r.Header.Get("Mcp-Session-Id") == "" && !g.newSession(agent) {
 			http.Error(w, "too many new MCP sessions: reuse one", http.StatusTooManyRequests)
 			return
 		}
 		if !ok {
 			g.Engine.Unauthenticated(policy.Request{"on": "mcp", "at": now(), "server": upstream, "tool": ""})
-			w.Header().Set("WWW-Authenticate", `Bearer realm="fences"`)
+			challenge := `Bearer realm="fences"`
+			if upstream == "" && g.PublicURL != "" && g.AuthServer != "" { // where to sign in (the MCP authorization spec)
+				challenge = `Bearer realm="fences", resource_metadata="` + g.PublicURL + `/.well-known/oauth-protected-resource/mcp", scope="mcp"`
+			}
+			w.Header().Set("WWW-Authenticate", challenge)
 			http.Error(w, "unknown credential", http.StatusUnauthorized)
 			return
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// request counts one of agent's requests, and says whether it's within RequestsPerMinute.
+func (g *Gateway) request(agent string) bool {
+	g.reqMu.Lock()
+	defer g.reqMu.Unlock()
+	if m := time.Now().Unix() / 60; m != g.reqMin || g.reqs == nil {
+		g.reqMin, g.reqs = m, map[string]int{}
+	}
+	g.reqs[agent]++
+	return g.reqs[agent] <= RequestsPerMinute
 }
 
 // agent is the agent whose Fences token is in h, if it may reach upstream.
@@ -119,6 +184,12 @@ func (g *Gateway) middleware(upstream string) sdk.Middleware {
 			if !ok {
 				return nil, fmt.Errorf("unknown credential")
 			}
+			if upstream == "" && method == "tools/list" {
+				return g.listAll(ctx, agent)
+			}
+			if upstream == "" {
+				return g.callAll(engine.WithTrace(ctx, header.Get("traceparent")), agent, req.GetParams().(*sdk.CallToolParamsRaw), header.Get("traceparent"))
+			}
 			if method == "tools/list" {
 				return g.listTools(ctx, agent, upstream)
 			}
@@ -134,19 +205,118 @@ func (g *Gateway) listTools(ctx context.Context, agent, upstream string) (*sdk.L
 	}
 	b := g.Engine.Store.Current()
 	out := &sdk.ListToolsResult{Tools: []*sdk.Tool{}}
+	names := map[string]bool{}
 	for tool, err := range s.Tools(ctx, nil) {
 		if err != nil {
 			g.drop(upstream, s)
 			slog.Warn("fences: upstream MCP server failed", "upstream", upstream, "err", err)
 			return nil, fmt.Errorf("upstream %s didn't answer", upstream)
 		}
+		names[tool.Name] = true
 		// Annotations such as readOnlyHint come from the upstream and never affect a decision
 		if b != nil && !g.Engine.Quarantined(agent) &&
 			b.Policy.Possible(policy.Request{"agent": agent, "on": "mcp", "at": now(), "server": upstream, "tool": tool.Name}) {
 			out.Tools = append(out.Tools, tool)
 		}
 	}
+	g.setListed(upstream, names)
 	return out, nil
+}
+
+// listAll is /mcp's tools/list: each upstream the agent may reach, asked at once, its tools named upstream__tool. An
+// upstream that doesn't answer in ListTimeout is left out (its tools come back when it does); the others still list.
+// Names and descriptions are the upstreams' text, passed on as text: nothing here reads or acts on them.
+func (g *Gateway) listAll(ctx context.Context, agent string) (*sdk.ListToolsResult, error) {
+	ups := []string{}
+	for _, up := range g.Engine.Upstreams(agent) {
+		if _, ok := g.Upstreams[up]; ok {
+			ups = append(ups, up)
+		}
+	}
+	lists := make([]*sdk.ListToolsResult, len(ups))
+	var wg gosync.WaitGroup
+	for i, up := range ups {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c, cancel := context.WithTimeout(ctx, ListTimeout)
+			defer cancel()
+			if l, err := g.listTools(c, agent, up); err == nil {
+				lists[i] = l
+			}
+		}()
+	}
+	wg.Wait()
+	out := &sdk.ListToolsResult{Tools: []*sdk.Tool{}}
+	for i, l := range lists {
+		if l == nil {
+			continue
+		}
+		for _, t := range l.Tools {
+			if name := ups[i] + Sep + t.Name; toolName.MatchString(name) {
+				c := *t
+				c.Name = name
+				out.Tools = append(out.Tools, &c)
+			}
+		}
+	}
+	slices.SortFunc(out.Tools, func(a, b *sdk.Tool) int { return strings.Compare(a.Name, b.Name) })
+	return out, nil
+}
+
+// callAll is /mcp's tools/call: upstream__tool goes to that upstream as tool, decided exactly as at /mcp/{upstream}.
+// The upstream must be one of the agent's, named exactly; what isn't answers as an error, and nothing is forwarded.
+func (g *Gateway) callAll(ctx context.Context, agent string, p *sdk.CallToolParamsRaw, traceparent string) (*sdk.CallToolResult, error) {
+	up, tool, ok := strings.Cut(p.Name, Sep)
+	if _, known := g.Upstreams[up]; !ok || !known || !slices.Contains(g.Engine.Upstreams(agent), up) {
+		return failed(fmt.Sprintf("No tool named %q: list the tools again", p.Name)), nil
+	}
+	q := *p
+	q.Name = tool
+	res, err := g.callTool(ctx, agent, up, &q, traceparent)
+	if err != nil {
+		return failed(fmt.Sprintf("%s isn't answering right now (%v): its other tools still work", up, err)), nil
+	}
+	return res, nil
+}
+
+func failed(text string) *sdk.CallToolResult {
+	return &sdk.CallToolResult{IsError: true, Content: []sdk.Content{&sdk.TextContent{Text: text}}}
+}
+
+func (g *Gateway) setListed(upstream string, names map[string]bool) {
+	g.listedMu.Lock()
+	defer g.listedMu.Unlock()
+	if g.listed == nil {
+		g.listed = map[string]map[string]bool{}
+	}
+	g.listed[upstream] = names
+}
+
+// isListed says whether upstream lists a tool named exactly name: from its last list, or a new one when it's not there
+// (a tool added since). An error: the upstream couldn't be asked.
+func (g *Gateway) isListed(ctx context.Context, upstream, name string) (bool, error) {
+	g.listedMu.Lock()
+	ok := g.listed[upstream][name]
+	g.listedMu.Unlock()
+	if ok {
+		return true, nil
+	}
+	s, err := g.session(ctx, upstream)
+	if err != nil {
+		return false, err
+	}
+	names := map[string]bool{}
+	for t, err := range s.Tools(ctx, nil) {
+		if err != nil {
+			g.drop(upstream, s)
+			slog.Warn("fences: upstream MCP server failed", "upstream", upstream, "err", err)
+			return false, fmt.Errorf("upstream %s didn't answer", upstream)
+		}
+		names[t.Name] = true
+	}
+	g.setListed(upstream, names)
+	return names[name], nil
 }
 
 func (g *Gateway) callTool(ctx context.Context, agent, upstream string, p *sdk.CallToolParamsRaw, traceparent string) (*sdk.CallToolResult, error) {
@@ -156,6 +326,13 @@ func (g *Gateway) callTool(ctx context.Context, agent, upstream string, p *sdk.C
 		if args, err = engine.ParseObject(p.Arguments); err != nil {
 			return nil, fmt.Errorf("tool arguments: %w", err)
 		}
+	}
+	// Only a tool the upstream lists, by its exact name: a name it would read another way (another case, a space) never
+	// reaches it, so a rule on the real name can't be got around
+	if listed, err := g.isListed(ctx, upstream, p.Name); err != nil {
+		return nil, err
+	} else if !listed {
+		return failed(fmt.Sprintf("No tool named %q on %s: list the tools again", p.Name, upstream)), nil
 	}
 	call := g.Engine.Decide(ctx, policy.Request{"agent": agent, "on": "mcp", "at": now(), "server": upstream, "tool": p.Name, "args": args})
 	if !call.Allowed() {

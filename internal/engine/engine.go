@@ -113,14 +113,35 @@ func (e *Engine) Agent(authorization, upstream string) (string, bool) {
 	}
 	sum := sha256.Sum256([]byte(token))
 	hash := []byte(hex.EncodeToString(sum[:]))
+	fresh := time.Since(e.Store.Synced()) <= OAuthFresh
 	for name, a := range b.Agents {
 		for _, c := range a.Credentials {
-			if c.Type == "token" && subtle.ConstantTimeCompare(hash, []byte(strings.ToLower(c.SHA256))) == 1 {
-				return name, slices.Contains(a.Upstreams, upstream)
+			if (c.Type == "token" || c.Type == "oauth_token") && subtle.ConstantTimeCompare(hash, []byte(strings.ToLower(c.SHA256))) == 1 {
+				if c.Type == "oauth_token" && (!fresh || float64(time.Now().UnixMilli())/1000 >= c.ExpiresAt) {
+					return "", false // expired, or the platform hasn't been heard from lately: it may have been disconnected
+				}
+				return name, upstream == "" || slices.Contains(a.Upstreams, upstream)
 			}
 		}
 	}
 	return "", false
+}
+
+// OAuthFresh is how long a signed-in agent's token holds after the platform was last heard from: a disconnect reaches
+// the gateway at its next sync, and when the platform can't be reached, these agents stop within this time.
+var OAuthFresh = 60 * time.Second
+
+// Upstreams are the upstreams the agent may reach, sorted; none for an agent not in the current bundle.
+func (e *Engine) Upstreams(agent string) []string {
+	b := e.Store.Current()
+	if b == nil {
+		return nil
+	}
+	a, ok := b.Agents[agent]
+	if !ok {
+		return nil
+	}
+	return slices.Sorted(slices.Values(a.Upstreams))
 }
 
 // ServiceAccount is the agent whose k8s_service_account credential is username, the name the Kubernetes API server
@@ -774,7 +795,7 @@ func noRepeats(dec *json.Decoder) error {
 // Health is the health object for sync (spec/PROTOCOL-GATEWAY.md, Sync).
 // Supports names what this gateway understands beyond the first protocol, for health: the platform sends a bundle
 // field only to gateways that list it, since an older one refuses a policy with a field it doesn't know.
-var Supports = []string{"catalogs", "learning", "leases", "notices"}
+var Supports = []string{"catalogs", "learning", "leases", "notices", "oauth"}
 
 func (e *Engine) Health() map[string]any {
 	perS, p99, upstreamErrors, uptime := e.stats.read()

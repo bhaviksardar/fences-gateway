@@ -76,7 +76,9 @@ This is the gateway's heartbeat and bundle pull in one request. It's sent every 
 {"bundle": {...}, "commands": [...]}
 ```
 - `bundle` is present only when the platform has a newer version than `bundle_version`.
-- `health.supports` lists what the gateway understands beyond the first version of this protocol: `catalogs`, `learning`. The platform puts a policy's `learning` only in bundles for gateways that list `learning` (an older one refuses a policy with a field it doesn't know, and keeps its last bundle).
+- `health.supports` lists what the gateway understands beyond the first version of this protocol: `catalogs`, `learning`, `leases`, `notices`, `oauth`. The platform puts a policy's `learning` only in bundles for gateways that list `learning` (an older one refuses a policy with a field it doesn't know, and keeps its last bundle), and signs agents in only for gateways that list `oauth`.
+- `health.upstreams`: the names of its configured upstreams, sorted: what an agent that signs in may be given.
+- `health.public_url`: the gateway's address as agents reach it (`https://host`), when it's configured. The platform signs agents in for `<public_url>/mcp` and issues their tokens to this gateway alone; it ignores an address another of its gateways already has.
 - `commands` works as in PROTOCOL.md: commands are derived from state and re-sent until the gateway acknowledges them.
 
 **Tool catalogs.** A gateway serving MCP upstreams reports what each one lists, so the platform knows a tool exists before an agent calls it:
@@ -111,7 +113,8 @@ The gateway verifies the exact bytes it received, then parses them. It never re-
  "agents": {
    "support-bot": {"credentials": [{"type": "token", "sha256": "9c1e..."}], "upstreams": ["crm", "mail"]},
    "sre-bot": {"credentials": [{"type": "k8s_service_account", "name": "system:serviceaccount:ops:sre-bot"}]},
-   "refund-vendor": {"credentials": [{"type": "header", "header": "X-Api-Key", "sha256": "71ab..."}]}
+   "refund-vendor": {"credentials": [{"type": "header", "header": "X-Api-Key", "sha256": "71ab..."}]},
+   "claude-billing": {"credentials": [{"type": "oauth_token", "sha256": "4d0f...", "expires_at": 1793610600}], "upstreams": ["billing"]}
  },
  "policy": {"default": "deny", "quarantined": [], "rules": [...]},
  "approval_timeout_s": 600}
@@ -120,7 +123,7 @@ The gateway verifies the exact bytes it received, then parses them. It never re-
 | Field | Meaning |
 |---|---|
 | `version` | Increases by at least 1 with every new bundle for this gateway. |
-| `agents` | Every agent this gateway serves, and how to recognize it. A **token** is one Fences issued, sent by an MCP client as `Authorization: Bearer`. A **header** is an API key the vendor sends in a named header (reserved: the platform doesn't issue these yet, and a gateway refuses a request that offers only one). Only SHA-256 hashes are in the bundle, never the secrets. |
+| `agents` | Every agent this gateway serves, and how to recognize it. A **token** is one Fences issued, sent by an MCP client as `Authorization: Bearer`. A **header** is an API key the vendor sends in a named header (reserved: the platform doesn't issue these yet, and a gateway refuses a request that offers only one). An **oauth_token** is an access token the platform issued when a person connected the agent by signing in (see One link and sign-in): it holds until `expires_at`, and only while the gateway has synced within the last 60 seconds. Only SHA-256 hashes are in the bundle, never the secrets. |
 | `upstreams` | The upstream MCP servers (names from the gateway's config) the agent may reach. Upstream credentials stay in the gateway's config and are never in a bundle. |
 | `policy` | A policy, per [rules/README.md](rules/README.md). |
 | `approval_timeout_s` | How long a call waits for an approval before it's denied. |
@@ -281,6 +284,14 @@ If the store can't be reached, the replica counts locally and marks each such de
 
 Approval answers go to the replica that asked. A Kubernetes approval is used when the same request comes back to that replica, but the API server picks a replica at random, so a group behind an admission webhook should have one replica until approvals are shared too.
 
+## One link and sign-in
+
+- **`/mcp`** lists the tools of every upstream the agent may reach, each named `<upstream>__<tool>` (only `A-Z a-z 0-9 _ . -`, at most 128 characters: a tool that can't be named so isn't listed). `/mcp/<upstream>` works as before. An upstream's name never contains `__`.
+- **A call** to `<upstream>__<tool>` is decided as a call to `<tool>` on `<upstream>`: rules see the real `server` and `tool`. On either path, only a tool the upstream listed, by exactly the name it listed, is forwarded; any other spelling (case, spaces, another prefix) is refused and never reaches an upstream.
+- **An upstream that's down** is left out of `/mcp`'s list (each is listed in parallel, for at most 10 s), and a call to it answers an error naming it; the others work.
+- **Sign-in** follows the MCP authorization spec (2026-07-28). `/mcp`'s 401 carries `WWW-Authenticate: Bearer realm="fences", resource_metadata="<public_url>/.well-known/oauth-protected-resource/mcp", scope="mcp"`; that document (RFC 9728) names `<public_url>/mcp` as the resource and the platform as its authorization server. The platform issues each signed-in agent its own `oauth_token` credentials, in this gateway's bundle only, so a token works at no other gateway. The token is never passed on: the gateway calls upstreams on its own sessions, with their own credentials.
+- **Disconnecting** an agent drops its credentials from the next bundle (about 2 s). With the platform unreachable, `oauth_token` credentials stop holding 60 s after the last sync that succeeded, while a key keeps to its lease: no signed-in agent outlives a disconnect by more than a minute.
+
 ## Fail mode
 
 The gateway keeps deciding from its last good bundle when the platform is unreachable, so most requests never notice. The fail mode applies only when the policy can't decide on its own ([decisions.md](../docs/decisions.md), section 4):
@@ -288,6 +299,7 @@ The gateway keeps deciding from its last good bundle when the platform is unreac
 | Situation | The gateway |
 |---|---|
 | No bundle yet (first start, platform unreachable), or no bundle on disk passes verification | Denies every request |
+| No sync has succeeded for 60 s (or none since it started) | Refuses every `oauth_token` credential (401); keys go on as usual |
 | `require_approval` and the platform can't be reached to ask (no answer, or a 5xx) | Uses the matching rule's `on_unavailable` (default `deny`) |
 | `require_approval` and the platform answers the request with a 4xx, `429` included | Denies: the platform is there and refused it, so `on_unavailable` doesn't apply. Otherwise an agent could flood approval requests until it's rate-limited, then go ahead unapproved |
 | Replicas share limits (see Replicas) and the shared store is unreachable | Counts locally and keeps deciding. The event carries `degraded: true` |
@@ -310,6 +322,7 @@ A disconnected gateway would otherwise enforce an old policy forever, and never 
 
 ## Changes to this file
 
+- **Unreleased:** one link and sign-in: `/mcp` with `<upstream>__<tool>` names, exact names on both paths, the `oauth_token` credential with `expires_at`, `health.public_url`, `supports: oauth`, the 401's `resource_metadata` and the protected resource metadata.
 - **Unreleased:** quarantine notices: a quarantine command's signed `notice`, passed between a group's gateways over mutual TLS, so a quarantine reaches peers while the platform is unreachable; the bundle's `group`.
 - **Unreleased:** leases: a bundle's `lease_s` and `on_lease_expired` (`keep`, `ask`, `deny`), measured from the last bundle accepted on a clock that can't be set back, renewed by a re-signed bundle of the same version, reported as `health.lease` and `safe_mode`. Older gateways ignore the fields.
 - **Unreleased:** store and forward: a full queue drops routine events first and keeps denials and approvals, caps by bytes as well as count (`queue_max_bytes`), and reports what it dropped as `gaps`. Events that arrive more than 5 minutes late are marked late and don't page.

@@ -18,6 +18,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -25,10 +26,14 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"slices"
+	"strings"
+	gosync "sync"
 	"syscall"
 	"time"
 
 	"github.com/bhaviksardar/fences-gateway/internal/approvals"
+	"github.com/bhaviksardar/fences-gateway/internal/demo"
 	"github.com/bhaviksardar/fences-gateway/internal/engine"
 	"github.com/bhaviksardar/fences-gateway/internal/hook"
 	"github.com/bhaviksardar/fences-gateway/internal/k8s"
@@ -71,7 +76,20 @@ type Config struct {
 		KeyFile  string   `json:"key_file"`
 		CAFile   string   `json:"ca_file"` // the CA the group's certificates are signed by: only its holders are peers
 	} `json:"peers"` // quarantine notices between the group's gateways (spec/PROTOCOL-GATEWAY.md, Quarantine notices)
-	Kubernetes *struct {
+	// PublicURL is this gateway's address as agents reach it, https://host (http only for localhost, to test on one
+	// machine): with it, /mcp answers a 401 that sends an agent to sign in with the platform (the MCP authorization
+	// spec), and the platform issues tokens for this gateway alone
+	PublicURL string `json:"public_url"`
+	// TrustProxy: the gateway sits behind one proxy that sets X-Forwarded-For and X-Forwarded-Proto (Railway's edge):
+	// the client's address is the last X-Forwarded-For entry, and a request the proxy got over plain http is refused
+	TrustProxy bool `json:"trust_proxy"`
+	Limits     struct {
+		PerAddressPerMinute int `json:"per_address_per_minute"` // every request, from one address: 1200 if unset
+		PerAgentPerMinute   int `json:"per_agent_per_minute"`   // one agent's MCP requests: 600 if unset
+	} `json:"limits"`
+	// DemoBilling serves an invented billing system as the upstream "billing" (internal/demo): for a test setup only
+	DemoBilling bool `json:"demo_billing"`
+	Kubernetes  *struct {
 		APIServer  string `json:"api_server"`  // default: the cluster the gateway runs in
 		TokenFile  string `json:"token_file"`  // default: the pod's service account token
 		CAFile     string `json:"ca_file"`     // default: the pod's service account CA
@@ -80,8 +98,17 @@ type Config struct {
 }
 
 func main() {
-	path := flag.String("config", "/etc/fences-gateway/config.json", "config file")
+	path := flag.String("config", "/etc/fences-gateway/config.json", "config file (FENCES_GATEWAY_CONFIG, if set, is the config itself, as JSON)")
+	health := flag.String("healthcheck", "", "check host:port/healthz and exit: for a container's health check (the image has no shell)")
 	flag.Parse()
+	if *health != "" {
+		c := &http.Client{Timeout: 3 * time.Second}
+		resp, err := c.Get("http://" + *health + "/healthz")
+		if err != nil || resp.StatusCode != 200 {
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := run(ctx, *path, nil); err != nil {
@@ -91,7 +118,12 @@ func main() {
 }
 
 func loadConfig(path string) (*Config, error) {
-	data, err := os.ReadFile(path)
+	data, err := []byte(os.Getenv("FENCES_GATEWAY_CONFIG")), error(nil)
+	if len(data) == 0 {
+		data, err = os.ReadFile(path)
+	} else {
+		path = "FENCES_GATEWAY_CONFIG"
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -101,8 +133,30 @@ func loadConfig(path string) (*Config, error) {
 	if err := dec.Decode(&c); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
+	if c.Listen == "" && os.Getenv("PORT") != "" { // a host that picks the port (Railway)
+		c.Listen = ":" + os.Getenv("PORT")
+	}
 	if c.Listen == "" {
 		c.Listen = ":8080"
+	}
+	if c.PublicURL != "" {
+		u, err := url.Parse(c.PublicURL)
+		local := err == nil && (u.Hostname() == "localhost" || u.Hostname() == "127.0.0.1")
+		if err != nil || u.Host == "" || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || (u.Scheme != "https" && !(u.Scheme == "http" && local)) {
+			return nil, fmt.Errorf("%s: public_url must be https://host (http only for localhost)", path)
+		}
+		c.PublicURL = strings.TrimSuffix(c.PublicURL, "/")
+	}
+	if c.DemoBilling {
+		if _, taken := c.Upstreams["billing"]; taken {
+			return nil, fmt.Errorf("%s: demo_billing serves the upstream \"billing\": there's one already", path)
+		}
+	}
+	if c.Limits.PerAddressPerMinute <= 0 {
+		c.Limits.PerAddressPerMinute = 1200
+	}
+	if c.Limits.PerAgentPerMinute <= 0 {
+		c.Limits.PerAgentPerMinute = 600
 	}
 	if err := sync.CheckURL(c.Platform); err != nil {
 		return nil, fmt.Errorf("%s: platform: %w", path, err)
@@ -113,8 +167,8 @@ func loadConfig(path string) (*Config, error) {
 		return nil, fmt.Errorf("%s: name and data_dir are required", path)
 	}
 	for name, u := range c.Upstreams {
-		if u.URL == "" || !upstreamName.MatchString(name) {
-			return nil, fmt.Errorf("%s: upstream %q needs a url, and a name of letters, digits, _ . - (not starting with .)", path, name)
+		if u.URL == "" || !upstreamName.MatchString(name) || strings.Contains(name, mcp.Sep) {
+			return nil, fmt.Errorf("%s: upstream %q needs a url, and a name of letters, digits, _ . - (not starting with ., without __)", path, name)
 		}
 		for k, v := range u.Headers {
 			u.Headers[k] = envRef.ReplaceAllStringFunc(v, func(ref string) string { return os.Getenv(ref[2 : len(ref)-1]) })
@@ -239,13 +293,40 @@ func run(ctx context.Context, path string, ready chan<- string) error {
 		peerMux.Handle("POST /peer/notices", eng.Notices.Handler())
 		peerSrv = &http.Server{Addr: p.Listen, Handler: peerMux, TLSConfig: tlsConf, ReadHeaderTimeout: 10 * time.Second}
 	}
-	syncer := &sync.Syncer{Client: client, Store: store, Health: eng.Health, Apply: eng.Apply, Urgent: eng.Approvals.Pending}
-	gw := &mcp.Gateway{Engine: eng, Upstreams: cfg.Upstreams}
+	health := func() map[string]any {
+		h := eng.Health()
+		if cfg.PublicURL != "" {
+			h["public_url"] = cfg.PublicURL // where agents sign in for: the platform issues their tokens to this gateway
+		}
+		h["upstreams"] = slices.Sorted(maps.Keys(cfg.Upstreams)) // what an agent that signs in may be given
+		return h
+	}
+	syncer := &sync.Syncer{Client: client, Store: store, Health: health, Apply: eng.Apply, Urgent: eng.Approvals.Pending}
+	if cfg.DemoBilling { // an invented billing system on loopback: nothing outside this process can reach it
+		dl, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			return err
+		}
+		demoSrv := &http.Server{Handler: demo.Billing(), ReadHeaderTimeout: 10 * time.Second}
+		go demoSrv.Serve(dl)
+		defer demoSrv.Close()
+		if cfg.Upstreams == nil {
+			cfg.Upstreams = map[string]mcp.Upstream{}
+		}
+		cfg.Upstreams["billing"] = mcp.Upstream{URL: "http://" + dl.Addr().String() + "/"}
+		slog.Warn("fences-gateway: demo billing is on: invented data, for a test setup only")
+	}
+	mcp.RequestsPerMinute = cfg.Limits.PerAgentPerMinute
+	gw := &mcp.Gateway{Engine: eng, Upstreams: cfg.Upstreams, PublicURL: cfg.PublicURL, AuthServer: strings.TrimSuffix(cfg.Platform, "/")}
 	syncer.Catalogs, syncer.CatalogsSent = gw.Catalogs, gw.CatalogsSent
 	defer gw.Close()
 
 	mux := http.NewServeMux()
-	mux.Handle("/mcp/", http.MaxBytesHandler(gw.Handler(), 4<<20))
+	mcpHandler := http.MaxBytesHandler(gw.Handler(), 4<<20)
+	mux.Handle("/mcp", mcpHandler)
+	mux.Handle("/mcp/", mcpHandler)
+	mux.Handle("GET /.well-known/oauth-protected-resource", gw.Metadata())
+	mux.Handle("GET /.well-known/oauth-protected-resource/mcp", gw.Metadata())
 	mux.Handle("/http/", http.MaxBytesHandler((&proxy.Proxy{Engine: eng, APIs: cfg.APIs}).Handler(), 4<<20))
 	mux.Handle("POST /hook/{name}", http.MaxBytesHandler(hook.Handler(eng), 4<<20))
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok\n")) })
@@ -258,8 +339,9 @@ func run(ctx context.Context, path string, ready chan<- string) error {
 	})
 	reqs, endReqs := context.WithCancel(context.Background())
 	defer endReqs()
-	srv := &http.Server{Addr: cfg.Listen, Handler: mux, ReadHeaderTimeout: 10 * time.Second,
-		BaseContext: func(net.Listener) context.Context { return reqs }}
+	// ReadTimeout bounds reading a request (its body is at most 4 MB); no write timeout: an agent's MCP stream is long-lived
+	srv := &http.Server{Addr: cfg.Listen, Handler: guard(cfg, mux), ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 60 * time.Second,
+		IdleTimeout: 2 * time.Minute, BaseContext: func(net.Listener) context.Context { return reqs }}
 
 	bg, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -292,6 +374,7 @@ func run(ctx context.Context, path string, ready chan<- string) error {
 		go contain.Run(bg, 2*time.Second) // quarantines from a bundle, and releases
 	}
 	go syncer.Run(bg)
+	go gw.RunCatalogs(bg) // each upstream's tools, reported to the platform: listed now and every CatalogEvery
 	go sync.Ship(bg, client, q, nil)
 	if peerSrv != nil {
 		pln, err := net.Listen("tcp", peerSrv.Addr)
@@ -335,6 +418,54 @@ func run(ctx context.Context, path string, ready chan<- string) error {
 	shutdown, done := context.WithTimeout(context.Background(), 10*time.Second)
 	defer done()
 	return srv.Shutdown(shutdown)
+}
+
+// guard is what's in front of every route: the off switch (FENCES_GATEWAY_OFF=1, or a file named OFF in the data
+// directory, checked on each request: every route but /healthz answers 503), plain http behind a proxy refused, and
+// each address's requests a minute.
+func guard(cfg *Config, next http.Handler) http.Handler {
+	var mu gosync.Mutex
+	seen, minute := map[string]int{}, int64(0)
+	offFile := filepath.Join(cfg.DataDir, "OFF")
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if os.Getenv("FENCES_GATEWAY_OFF") == "1" || fileExists(offFile) {
+			http.Error(w, "this gateway is switched off", http.StatusServiceUnavailable)
+			return
+		}
+		addr, _, _ := net.SplitHostPort(r.RemoteAddr)
+		if cfg.TrustProxy {
+			if p := r.Header.Get("X-Forwarded-Proto"); p != "" && p != "https" {
+				http.Error(w, "use https", http.StatusBadRequest)
+				return
+			}
+			if xff := r.Header.Values("X-Forwarded-For"); len(xff) > 0 { // the last entry: the one the proxy added
+				parts := strings.Split(xff[len(xff)-1], ",")
+				addr = strings.TrimSpace(parts[len(parts)-1])
+			}
+		}
+		mu.Lock()
+		if m := time.Now().Unix() / 60; m != minute {
+			seen, minute = map[string]int{}, m
+		}
+		seen[addr]++
+		over := seen[addr] > cfg.Limits.PerAddressPerMinute
+		mu.Unlock()
+		if over {
+			w.Header().Set("Retry-After", "60")
+			http.Error(w, "too many requests from this address", http.StatusTooManyRequests)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
 }
 
 // peerTLS is mutual TLS for the peer listener and the peer client alike: this node's certificate, and only the group's

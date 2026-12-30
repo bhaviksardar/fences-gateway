@@ -230,6 +230,11 @@ func (s *Syncer) Once(ctx context.Context) error {
 		s.mu.Lock()
 		s.bundleErr = err
 		s.mu.Unlock()
+		if err == nil {
+			s.Store.MarkSynced()
+		}
+	} else {
+		s.Store.MarkSynced() // nothing newer: what it holds is current
 	}
 	received := false
 	for _, raw := range reply.Commands {

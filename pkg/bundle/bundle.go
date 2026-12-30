@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/bhaviksardar/fences-gateway/pkg/policy"
 )
@@ -43,13 +44,15 @@ type Agent struct {
 	Upstreams   []string     `json:"upstreams,omitempty"`
 }
 
-// Credential is one way an agent proves who it is. Type is "token", "header" or "k8s_service_account"; secrets appear
-// only as SHA-256 hashes.
+// Credential is one way an agent proves who it is. Type is "token", "header", "k8s_service_account" or "oauth_token"
+// (an access token the platform issued to an agent that signed in, for this gateway only: it ends at ExpiresAt, and
+// holds only while the platform has been heard from lately, Store.Synced); secrets appear only as SHA-256 hashes.
 type Credential struct {
-	Type   string `json:"type"`
-	SHA256 string `json:"sha256,omitempty"`
-	Header string `json:"header,omitempty"`
-	Name   string `json:"name,omitempty"`
+	Type      string  `json:"type"`
+	SHA256    string  `json:"sha256,omitempty"`
+	Header    string  `json:"header,omitempty"`
+	Name      string  `json:"name,omitempty"`
+	ExpiresAt float64 `json:"expires_at,omitempty"`
 }
 
 // Verify checks raw (an Envelope's JSON) against the trusted signing keys and this gateway's id, then parses it. It
@@ -105,6 +108,19 @@ type Store struct {
 
 	mu      sync.Mutex // serializes Load and Apply
 	current atomic.Pointer[Bundle]
+	synced  atomic.Int64 // unix ms of the last sync that left this store current; 0: none since start
+}
+
+// MarkSynced records that the platform answered a sync and this store holds what it sent.
+func (s *Store) MarkSynced() { s.synced.Store(time.Now().UnixMilli()) }
+
+// Synced is when the platform last answered a sync this store kept up with; the zero time if never since start (a
+// bundle read from disk isn't one).
+func (s *Store) Synced() time.Time {
+	if ms := s.synced.Load(); ms > 0 {
+		return time.UnixMilli(ms)
+	}
+	return time.Time{}
 }
 
 // Current is the bundle to decide with, or nil if there is none yet, in which case every request is denied
